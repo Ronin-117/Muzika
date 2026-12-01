@@ -18,6 +18,7 @@ import {
   RefreshCw,
   SearchCheck,
   Loader2,
+  EyeOff,
 } from 'lucide-react';
 
 export const SongOptionsMenuModal: React.FC = () => {
@@ -41,6 +42,8 @@ export const SongOptionsMenuModal: React.FC = () => {
     setIsSleepTimerOpen,
     setIsSongInfoOpen,
     getSongCoverUrl,
+    isQuietTagged,
+    toggleQuietTag,
     themeColors,
     hapticFeedback,
     showToast,
@@ -53,6 +56,7 @@ export const SongOptionsMenuModal: React.FC = () => {
   const song = songOptionsMenuTarget.song;
   const liked = isLiked(song.id);
   const cached = isSongCached(song.id);
+  const quietTagged = isQuietTagged(song.id);
 
   const handleClose = () => {
     hapticFeedback();
@@ -339,6 +343,20 @@ export const SongOptionsMenuModal: React.FC = () => {
           >
             <Share2 className="w-4 h-4 text-orange-400" />
             <span>Share Track Link</span>
+          </button>
+
+          <button
+            onClick={() => {
+              toggleQuietTag(song.id);
+              setSongOptionsMenuTarget(null);
+            }}
+            className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl hover:bg-white/10 text-left transition"
+          >
+            <span className="flex items-center gap-3">
+              <EyeOff className="w-4 h-4 text-white/55" />
+              <span className="text-white/80">Quiet Filter</span>
+            </span>
+            {quietTagged && <span className="w-1.5 h-1.5 rounded-full bg-rose-500/80 shrink-0" />}
           </button>
 
           <button

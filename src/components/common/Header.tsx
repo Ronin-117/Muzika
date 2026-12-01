@@ -14,13 +14,46 @@ export const Header: React.FC = () => {
     hapticFeedback,
     cacheRestoreProgress,
     showToast,
+    quietModeActive,
+    toggleQuietMode,
   } = useMusic();
   const { isInstalled } = usePWAInstall();
+  const logoTapTimestampsRef = React.useRef<number[]>([]);
 
   const formatCountdown = (secs: number) => {
     const m = Math.floor(secs / 60);
     const s = secs % 60;
     return `${m}:${s < 10 ? '0' : ''}${s}`;
+  };
+
+  const getQuietIconColor = (accentHex: string): string => {
+    const clean = (accentHex || '').replace('#', '');
+    if (clean.length === 6) {
+      const r = parseInt(clean.slice(0, 2), 16);
+      const g = parseInt(clean.slice(2, 4), 16);
+      const b = parseInt(clean.slice(4, 6), 16);
+      // Warm coral/orange/red accents need deep crimson so the icon stays clearly distinct yet subtle
+      if (r > 170 && g < 140 && b < 120) {
+        return '#7f1d1d';
+      }
+    }
+    return '#dc2626';
+  };
+
+  const handleLogoClick = () => {
+    hapticFeedback();
+    setActiveTab('home');
+
+    const now = performance.now();
+    const recent = logoTapTimestampsRef.current.filter((t) => now - t < 750);
+    recent.push(now);
+    logoTapTimestampsRef.current = recent;
+
+    if (recent.length >= 3) {
+      logoTapTimestampsRef.current = [];
+      toggleQuietMode();
+      window.setTimeout(() => hapticFeedback(), 75);
+    }
   };
 
   return (
@@ -30,17 +63,17 @@ export const Header: React.FC = () => {
     >
       {/* Brand */}
       <div
-        onClick={() => {
-          hapticFeedback();
-          setActiveTab('home');
-        }}
+        onClick={handleLogoClick}
         className="flex items-center gap-2.5 cursor-pointer select-none group"
       >
         <div
           className="w-9 h-9 rounded-2xl flex items-center justify-center shadow-md transition transform group-hover:scale-105"
           style={{ backgroundColor: themeColors.accent }}
         >
-          <Music className="w-5 h-5 text-white" />
+          <Music
+            className="w-5 h-5 transition-colors duration-300"
+            style={{ color: quietModeActive ? getQuietIconColor(themeColors.accent) : '#ffffff' }}
+          />
         </div>
         <div className="flex flex-col">
           <div className="flex items-center gap-1.5">

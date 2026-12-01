@@ -22,6 +22,10 @@ const STORAGE_KEYS = {
   SONG_SYNC_OVERRIDES: 'muzika_song_sync_overrides',
   AUTO_RESUME_ON_CALL: 'muzika_auto_resume_on_call',
   SKIP_NON_BG_SONGS: 'muzika_skip_non_bg_songs',
+  LYRICS_TRANSLATE_EN: 'muzika_lyrics_translate_en',
+  LYRICS_STYLE: 'muzika_lyrics_style',
+  QUIET_TAGGED_IDS: 'muzika_quiet_tagged_ids',
+  QUIET_MODE_ACTIVE: 'muzika_quiet_mode_active',
 };
 
 export const DEFAULT_EQUALIZER: EqualizerSettings = {
@@ -412,6 +416,66 @@ export class StorageService {
   static saveSkipNonBgSongs(enabled: boolean): void {
     try {
       localStorage.setItem(STORAGE_KEYS.SKIP_NON_BG_SONGS, String(enabled));
+    } catch {}
+  }
+
+  static getLyricsTranslateEn(): boolean {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.LYRICS_TRANSLATE_EN) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  static saveLyricsTranslateEn(enabled: boolean): void {
+    try {
+      localStorage.setItem(STORAGE_KEYS.LYRICS_TRANSLATE_EN, String(enabled));
+    } catch {}
+  }
+
+  static getLyricsStyle(): 'standard' | 'kinetic' {
+    try {
+      const val = localStorage.getItem(STORAGE_KEYS.LYRICS_STYLE);
+      return val === 'kinetic' ? 'kinetic' : 'standard';
+    } catch {
+      return 'standard';
+    }
+  }
+
+  static saveLyricsStyle(style: 'standard' | 'kinetic'): void {
+    try {
+      localStorage.setItem(STORAGE_KEYS.LYRICS_STYLE, style);
+    } catch {}
+  }
+
+  static getQuietTaggedIds(): string[] {
+    try {
+      const data = localStorage.getItem(STORAGE_KEYS.QUIET_TAGGED_IDS);
+      if (data) {
+        const parsed = JSON.parse(data);
+        if (Array.isArray(parsed)) return parsed.filter((x) => typeof x === 'string');
+      }
+    } catch {}
+    return [];
+  }
+
+  static saveQuietTaggedIds(ids: string[]): void {
+    try {
+      localStorage.setItem(STORAGE_KEYS.QUIET_TAGGED_IDS, JSON.stringify(ids));
+    } catch {}
+  }
+
+  static getQuietModeActive(): boolean {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.QUIET_MODE_ACTIVE) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  static saveQuietModeActive(active: boolean): void {
+    try {
+      localStorage.setItem(STORAGE_KEYS.QUIET_MODE_ACTIVE, String(active));
     } catch {}
   }
 

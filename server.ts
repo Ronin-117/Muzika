@@ -1179,6 +1179,213 @@ app.get('/api/lyrics', async (req: Request, res: Response) => {
   return res.json({ syncedLyrics: null, plainLyrics: null });
 });
 
+// 4b. Lyrics Translation Endpoint (Tamil, Malayalam, Hindi, etc. -> English, line-aligned for LRC)
+const translateCache = new Map<string, { lines: string[]; timestamp: number }>();
+const TRANSLATE_CACHE_TTL = 24 * 60 * 60 * 1000;
+
+function detectLyricsLangCode(sample: string): string {
+  if (/[\u0B80-\u0BFF]/.test(sample)) return 'ta'; // Tamil
+  if (/[\u0D00-\u0D7F]/.test(sample)) return 'ml'; // Malayalam
+  if (/[\u0900-\u097F]/.test(sample)) return 'hi'; // Hindi / Devanagari
+  if (/[\u0C00-\u0C7F]/.test(sample)) return 'te'; // Telugu
+  if (/[\u0C80-\u0CFF]/.test(sample)) return 'kn'; // Kannada
+  if (/[\u0980-\u09FF]/.test(sample)) return 'bn'; // Bengali
+  if (/[\u0A00-\u0A7F]/.test(sample)) return 'pa'; // Punjabi
+  if (/[\u0A80-\u0AFF]/.test(sample)) return 'gu'; // Gujarati
+  if (/[\uAC00-\uD7AF\u1100-\u11FF]/.test(sample)) return 'ko'; // Korean
+  if (/[\u3040-\u30FF]/.test(sample)) return 'ja'; // Japanese
+  if (/[\u4E00-\u9FFF]/.test(sample)) return 'zh-CN'; // Chinese
+  if (/[\u0600-\u06FF]/.test(sample)) return 'ar'; // Arabic
+  if (/[\u0400-\u04FF]/.test(sample)) return 'ru'; // Cyrillic
+  if (/[\u0E00-\u0E7F]/.test(sample)) return 'th'; // Thai
+  return 'Autodetect';
+}
+
+function isSimpleAsciiSymbolOrBlank(line: string): boolean {
+  const t = line.trim();
+  return !t || /^[\s♪♫•\-.,!?'"()[\]]+$/.test(t);
+}
+
+app.post('/api/translate', async (req: Request, res: Response) => {
+  const rawLines = req.body?.lines;
+  if (!Array.isArray(rawLines) || rawLines.length === 0) {
+    return res.status(400).json({ error: 'lines array required' });
+  }
+
+  const lines: string[] = rawLines.slice(0, 350).map((l: any) => String(l ?? ''));
+  const cacheKey = lines.join('\n');
+  const cached = translateCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < TRANSLATE_CACHE_TTL) {
+    return res.json({ lines: cached.lines });
+  }
+
+  try {
+    // 1. Try Google Translate single-shot endpoint (fast on residential / self-hosted servers)
+    const nonEmptyIndices: number[] = [];
+    const nonEmptyTexts: string[] = [];
+    lines.forEach((l, i) => {
+      if (!isSimpleAsciiSymbolOrBlank(l)) {
+        nonEmptyIndices.push(i);
+        nonEmptyTexts.push(l.trim());
+      }
+    });
+
+    if (nonEmptyTexts.length === 0) {
+      return res.json({ lines });
+    }
+
+    let googleTranslated: string[] | null = null;
+    try {
+      // Translate in <=1600-char chunks using newline alignment
+      const chunkGroups: { indices: number[]; texts: string[] }[] = [];
+      let curIdx: number[] = [];
+      let curTxt: string[] = [];
+      let curLen = 0;
+
+      for (let i = 0; i < nonEmptyTexts.length; i++) {
+        const lineText = nonEmptyTexts[i].replace(/\n+/g, ' ');
+        if (curLen + lineText.length + 1 > 1600 && curTxt.length > 0) {
+          chunkGroups.push({ indices: curIdx, texts: curTxt });
+          curIdx = [];
+          curTxt = [];
+          curLen = 0;
+        }
+        curIdx.push(nonEmptyIndices[i]);
+        curTxt.push(lineText);
+        curLen += lineText.length + 1;
+      }
+      if (curTxt.length > 0) chunkGroups.push({ indices: curIdx, texts: curTxt });
+
+      const out = [...lines];
+      let gFailed = false;
+      for (const grp of chunkGroups) {
+        const qText = grp.texts.join('\n');
+        const gUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(qText)}`;
+        const gResp = await fetch(gUrl, { signal: AbortSignal.timeout(4500) });
+        if (!gResp.ok) {
+          gFailed = true;
+          break;
+        }
+        const gData: any = await gResp.json();
+        const combined = Array.isArray(gData?.[0])
+          ? gData[0].map((seg: any) => seg?.[0] || '').join('')
+          : '';
+        const splitLines = combined.split('\n');
+        if (!combined || splitLines.length !== grp.texts.length) {
+          gFailed = true;
+          break;
+        }
+        grp.indices.forEach((origIdx, j) => {
+          out[origIdx] = splitLines[j]?.trim() || out[origIdx];
+        });
+      }
+      if (!gFailed) {
+        googleTranslated = out;
+      }
+    } catch {
+      // Fall back to MyMemory below
+    }
+
+    if (googleTranslated) {
+      if (translateCache.size >= 200) {
+        const firstKey = translateCache.keys().next().value;
+        if (firstKey) translateCache.delete(firstKey);
+      }
+      translateCache.set(cacheKey, { lines: googleTranslated, timestamp: Date.now() });
+      return res.json({ lines: googleTranslated });
+    }
+
+    // 2. Fallback: MyMemory API with script auto-detection & line-aligned chunking
+    const detectedLang = detectLyricsLangCode(nonEmptyTexts.join(' '));
+    const chunks: { indices: number[]; texts: string[] }[] = [];
+    let curIndices: number[] = [];
+    let curTexts: string[] = [];
+    let curChars = 0;
+
+    for (let i = 0; i < nonEmptyTexts.length; i++) {
+      const cleanLine = nonEmptyTexts[i].replace(/\n+/g, ' ');
+      if (curChars + cleanLine.length + 1 > 400 && curTexts.length > 0) {
+        chunks.push({ indices: curIndices, texts: curTexts });
+        curIndices = [];
+        curTexts = [];
+        curChars = 0;
+      }
+      curIndices.push(nonEmptyIndices[i]);
+      curTexts.push(cleanLine);
+      curChars += cleanLine.length + 1;
+    }
+    if (curTexts.length > 0) {
+      chunks.push({ indices: curIndices, texts: curTexts });
+    }
+
+    const resultLines = [...lines];
+    const translateSingle = async (text: string, lang: string): Promise<string> => {
+      try {
+        const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text.slice(0, 450))}&langpair=${encodeURIComponent(lang)}|en`;
+        const resp = await fetch(mmUrl, { signal: AbortSignal.timeout(5000) });
+        if (resp.ok) {
+          const d: any = await resp.json();
+          const t = String(d?.responseData?.translatedText || '').trim();
+          if (t && !t.toUpperCase().startsWith('MYMEMORY WARNING')) {
+            return t;
+          }
+        }
+      } catch {}
+      return text;
+    };
+
+    // Process up to 4 chunks at a time
+    for (let cStart = 0; cStart < chunks.length; cStart += 4) {
+      const batch = chunks.slice(cStart, cStart + 4);
+      await Promise.all(
+        batch.map(async (chunk) => {
+          const chunkLang = detectLyricsLangCode(chunk.texts.join(' '));
+          const langToUse = chunkLang !== 'Autodetect' ? chunkLang : detectedLang;
+          const joined = chunk.texts.join('\n');
+          try {
+            const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(joined)}&langpair=${encodeURIComponent(langToUse)}|en`;
+            const resp = await fetch(mmUrl, { signal: AbortSignal.timeout(5500) });
+            if (resp.ok) {
+              const d: any = await resp.json();
+              const translated = String(d?.responseData?.translatedText || '');
+              const parts = translated.split('\n');
+              if (
+                translated &&
+                !translated.toUpperCase().startsWith('MYMEMORY WARNING') &&
+                parts.length === chunk.texts.length
+              ) {
+                chunk.indices.forEach((origIdx, j) => {
+                  resultLines[origIdx] = parts[j].trim() || resultLines[origIdx];
+                });
+                return;
+              }
+            }
+          } catch {}
+
+          // Line-by-line fallback if batch split mismatched
+          for (let j = 0; j < chunk.texts.length; j++) {
+            const lineLang = detectLyricsLangCode(chunk.texts[j]);
+            resultLines[chunk.indices[j]] = await translateSingle(
+              chunk.texts[j],
+              lineLang !== 'Autodetect' ? lineLang : langToUse
+            );
+          }
+        })
+      );
+    }
+
+    if (translateCache.size >= 200) {
+      const firstKey = translateCache.keys().next().value;
+      if (firstKey) translateCache.delete(firstKey);
+    }
+    translateCache.set(cacheKey, { lines: resultLines, timestamp: Date.now() });
+    return res.json({ lines: resultLines });
+  } catch (err: any) {
+    console.warn('Error in /api/translate:', err?.message || err);
+    return res.status(502).json({ error: 'Translation failed', lines });
+  }
+});
+
 // Start Server: In development mode, mount Vite middleware; in production, serve built dist/
 async function startServer() {
   if (!isProd) {

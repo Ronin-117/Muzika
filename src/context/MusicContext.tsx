@@ -174,6 +174,13 @@ interface MusicContextType {
   skipNonBgSongs: boolean;
   setSkipNonBgSongs: (enabled: boolean) => void;
 
+  // Discreet track filter (toggled quietly without visible mode banners)
+  quietTaggedIds: string[];
+  isQuietTagged: (songId: string) => boolean;
+  toggleQuietTag: (songId: string) => void;
+  quietModeActive: boolean;
+  toggleQuietMode: () => void;
+
   // User collections
   likedSongs: Song[];
   toggleLike: (song: Song) => void;
@@ -766,6 +773,16 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   const [skipNonBgSongs, setSkipNonBgSongsState] = useState<boolean>(() => StorageService.getSkipNonBgSongs());
   const skipNonBgSongsRef = useRef<boolean>(skipNonBgSongs);
   skipNonBgSongsRef.current = skipNonBgSongs;
+
+  // Discreet quiet track filter (toggled silently via header icon triple-tap)
+  const [quietTaggedIds, setQuietTaggedIds] = useState<string[]>(() => StorageService.getQuietTaggedIds());
+  const quietTaggedSet = useMemo(() => new Set<string>(quietTaggedIds), [quietTaggedIds]);
+  const quietTaggedSetRef = useRef<Set<string>>(quietTaggedSet);
+  quietTaggedSetRef.current = quietTaggedSet;
+
+  const [quietModeActive, setQuietModeActive] = useState<boolean>(() => StorageService.getQuietModeActive());
+  const quietModeActiveRef = useRef<boolean>(quietModeActive);
+  quietModeActiveRef.current = quietModeActive;
 
   // Multiple Queues feature (Toggleable in Settings)
   const [enableMultipleQueues, setEnableMultipleQueuesState] = useState<boolean>(() => startupQueueResolution.enableMultipleQueues);
@@ -1546,6 +1563,101 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         : 'Skipping non-background songs disabled'
     );
   };
+
+  const isQuietTagged = useCallback(
+    (songId: string) => quietTaggedSet.has(songId),
+    [quietTaggedSet]
+  );
+
+  const toggleQuietTag = useCallback((songId: string) => {
+    if (!songId) return;
+    hapticFeedback();
+    const currentlyTagged = quietTaggedSetRef.current.has(songId);
+    const nextIds = currentlyTagged
+      ? quietTaggedIds.filter((id) => id !== songId)
+      : [...quietTaggedIds, songId];
+    setQuietTaggedIds(nextIds);
+    const nextSet = new Set<string>(nextIds);
+    quietTaggedSetRef.current = nextSet;
+    StorageService.saveQuietTaggedIds(nextIds);
+
+    // If mode is active and user just tagged the currently playing track, advance silently
+    if (!currentlyTagged && quietModeActiveRef.current && currentSongRef.current?.id === songId) {
+      const activeQueue = queueRef.current;
+      const curIdx = queueIndexRef.current;
+      let candidateIdx = -1;
+      for (let i = 1; i <= activeQueue.length; i++) {
+        const idx = curIdx + i < activeQueue.length
+          ? curIdx + i
+          : repeatModeRef.current === 'all'
+          ? (curIdx + i) % activeQueue.length
+          : -1;
+        if (idx === -1) break;
+        const s = activeQueue[idx];
+        if (s && !nextSet.has(s.id) && !isBlacklisted(s)) {
+          candidateIdx = idx;
+          break;
+        }
+      }
+      if (candidateIdx !== -1) {
+        playIndexRef.current(candidateIdx, 0, activeQueue, undefined, {
+          direction: 1,
+          visited: [curIdx],
+          skippedCount: 1,
+        });
+      } else {
+        pausePlaybackRef.current();
+      }
+    }
+  }, [quietTaggedIds]);
+
+  const toggleQuietMode = useCallback(() => {
+    hapticFeedback();
+    const nextActive = !quietModeActiveRef.current;
+    setQuietModeActive(nextActive);
+    quietModeActiveRef.current = nextActive;
+    StorageService.saveQuietModeActive(nextActive);
+
+    if (nextActive && currentSongRef.current && quietTaggedSetRef.current.has(currentSongRef.current.id)) {
+      const activeQueue = queueRef.current;
+      const curIdx = queueIndexRef.current;
+      let candidateIdx = -1;
+      if (isShuffleRef.current && activeQueue.length > 1) {
+        const available: number[] = [];
+        for (let i = 0; i < activeQueue.length; i++) {
+          if (i !== curIdx && !quietTaggedSetRef.current.has(activeQueue[i].id)) {
+            available.push(i);
+          }
+        }
+        if (available.length > 0) {
+          candidateIdx = available[Math.floor(Math.random() * available.length)];
+        }
+      } else {
+        for (let i = 1; i <= activeQueue.length; i++) {
+          const idx = curIdx + i < activeQueue.length
+            ? curIdx + i
+            : repeatModeRef.current === 'all'
+            ? (curIdx + i) % activeQueue.length
+            : -1;
+          if (idx === -1) break;
+          const s = activeQueue[idx];
+          if (s && !quietTaggedSetRef.current.has(s.id)) {
+            candidateIdx = idx;
+            break;
+          }
+        }
+      }
+      if (candidateIdx !== -1) {
+        playIndexRef.current(candidateIdx, 0, activeQueue, undefined, {
+          direction: 1,
+          visited: [curIdx],
+          skippedCount: 1,
+        });
+      } else {
+        pausePlaybackRef.current();
+      }
+    }
+  }, []);
 
   useEffect(() => {
     if (theme === 'dynamic') {
@@ -2430,18 +2542,76 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     if (!rawSong) return;
     const song = StorageService.applySongSyncOverride(rawSong);
 
-    // Check blacklist: if blacklisted, try skip to next
-    if (isBlacklisted(song)) {
-      const blVisited = new Set<number>(skipCtx?.visited || []);
-      blVisited.add(index);
-      if (index + 1 < activeQueue.length && !blVisited.has(index + 1)) {
-        playIndex(index + 1, 0, activeQueue, undefined, {
-          direction: skipCtx?.direction ?? 1,
-          visited: Array.from(blVisited),
-          skippedCount: skipCtx?.skippedCount ?? 0,
+    // Check blacklist & quiet filter mode: skip silently to next eligible track
+    const isQuietSkipped = quietModeActiveRef.current && quietTaggedSetRef.current.has(song.id);
+    if (isBlacklisted(song) || isQuietSkipped) {
+      const dir: 1 | -1 = skipCtx?.direction ?? 1;
+      const visitedSet = new Set<number>(skipCtx?.visited || []);
+      visitedSet.add(index);
+
+      let nextIdx = -1;
+      if (isShuffleRef.current && activeQueue.length > 1) {
+        const unvisited: number[] = [];
+        for (let idxCand = 0; idxCand < activeQueue.length; idxCand++) {
+          if (!visitedSet.has(idxCand)) unvisited.push(idxCand);
+        }
+        if (unvisited.length > 0) {
+          nextIdx = unvisited[Math.floor(Math.random() * unvisited.length)];
+        }
+      } else if (dir === 1) {
+        for (let offset = 1; offset <= activeQueue.length; offset++) {
+          const candIdx = index + offset;
+          if (candIdx < activeQueue.length) {
+            if (!visitedSet.has(candIdx)) {
+              nextIdx = candIdx;
+              break;
+            }
+          } else if (repeatModeRef.current === 'all') {
+            const wrapIdx = candIdx % activeQueue.length;
+            if (!visitedSet.has(wrapIdx)) {
+              nextIdx = wrapIdx;
+              break;
+            }
+          } else {
+            break;
+          }
+        }
+      } else {
+        for (let offset = 1; offset <= activeQueue.length; offset++) {
+          const candIdx = index - offset;
+          if (candIdx >= 0) {
+            if (!visitedSet.has(candIdx)) {
+              nextIdx = candIdx;
+              break;
+            }
+          } else if (repeatModeRef.current === 'all') {
+            const wrapIdx = ((candIdx % activeQueue.length) + activeQueue.length) % activeQueue.length;
+            if (!visitedSet.has(wrapIdx)) {
+              nextIdx = wrapIdx;
+              break;
+            }
+          } else {
+            break;
+          }
+        }
+      }
+
+      if (nextIdx !== -1 && (skipCtx?.skippedCount ?? 0) < activeQueue.length) {
+        await playIndex(nextIdx, 0, activeQueue, undefined, {
+          direction: dir,
+          visited: Array.from(visitedSet),
+          skippedCount: (skipCtx?.skippedCount ?? 0) + 1,
         });
         return;
       }
+
+      activeEngineRef.current = 'html';
+      if (ytControllerRef.current) ytControllerRef.current.pause();
+      if (htmlAudioRef.current) htmlAudioRef.current.pause();
+      silentKeepAliveRef.current?.pause();
+      audioFocusManager.stop();
+      setIsPlaying(false);
+      return;
     }
 
     const reqId = ++playRequestIdRef.current;
@@ -4193,6 +4363,11 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
           setAutoResumeOnCall,
           skipNonBgSongs,
           setSkipNonBgSongs,
+          quietTaggedIds,
+          isQuietTagged,
+          toggleQuietTag,
+          quietModeActive,
+          toggleQuietMode,
         }}
       >
         {children}

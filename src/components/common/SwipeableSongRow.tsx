@@ -33,11 +33,13 @@ export const SwipeableSongRow: React.FC<SwipeableSongRowProps> = memo(({
     setSongOptionsMenuTarget,
     hapticFeedback,
     currentSong,
+    isQuietTagged,
     themeColors,
   } = useMusic();
   const [addedMode, setAddedMode] = useState<'next' | 'end' | null>(null);
 
   const isCurrentlyActive = isSameSong(currentSong, song);
+  const quietTagged = isQuietTagged(song.id);
 
   const foregroundRef = useRef<HTMLDivElement | null>(null);
   const bgRef = useRef<HTMLDivElement | null>(null);
@@ -336,6 +338,14 @@ export const SwipeableSongRow: React.FC<SwipeableSongRowProps> = memo(({
       >
         {children}
       </div>
+
+      {/* Subtle unassuming corner dot for discreetly filtered tracks */}
+      {quietTagged && (
+        <span
+          aria-hidden="true"
+          className="absolute bottom-1.5 right-2 w-1.5 h-1.5 rounded-full bg-rose-500/75 pointer-events-none z-20"
+        />
+      )}
 
       {/* Fast Non-Blocking Confirmation Flash */}
       {addedMode && (

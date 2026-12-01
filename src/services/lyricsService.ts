@@ -93,3 +93,106 @@ export async function fetchLyricsFromLrcLib(
     return null;
   }
 }
+
+const translatedLyricsCache = new Map<string, string[]>();
+
+export async function translateLyricsLines(lines: string[], cacheKey?: string): Promise<string[]> {
+  if (!Array.isArray(lines) || lines.length === 0) return [];
+  const memKey = cacheKey || lines.join('\n').slice(0, 1200);
+  if (translatedLyricsCache.has(memKey)) {
+    return translatedLyricsCache.get(memKey)!;
+  }
+
+  const nonEmptyIndices: number[] = [];
+  const nonEmptyTexts: string[] = [];
+  lines.forEach((l, i) => {
+    const t = String(l || '').trim();
+    if (t && !/^[\s♪♫•\-.,!?'"()[\]]+$/.test(t)) {
+      nonEmptyIndices.push(i);
+      nonEmptyTexts.push(t.replace(/\n+/g, ' '));
+    }
+  });
+
+  if (nonEmptyTexts.length === 0) {
+    return lines;
+  }
+
+  // 1. Try direct browser-side Google Translate first (runs from user's own IP, single request per chunk)
+  try {
+    const out = [...lines];
+    const groups: { indices: number[]; texts: string[] }[] = [];
+    let curIdx: number[] = [];
+    let curTxt: string[] = [];
+    let curLen = 0;
+
+    for (let i = 0; i < nonEmptyTexts.length; i++) {
+      const txt = nonEmptyTexts[i];
+      if (curLen + txt.length + 1 > 1600 && curTxt.length > 0) {
+        groups.push({ indices: curIdx, texts: curTxt });
+        curIdx = [];
+        curTxt = [];
+        curLen = 0;
+      }
+      curIdx.push(nonEmptyIndices[i]);
+      curTxt.push(txt);
+      curLen += txt.length + 1;
+    }
+    if (curTxt.length > 0) groups.push({ indices: curIdx, texts: curTxt });
+
+    let allOk = true;
+    for (const grp of groups) {
+      const signal =
+        typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+          ? AbortSignal.timeout(4500)
+          : undefined;
+      const resp = await fetch(
+        `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(grp.texts.join('\n'))}`,
+        { signal }
+      );
+      if (!resp.ok) {
+        allOk = false;
+        break;
+      }
+      const data: any = await resp.json();
+      const combined = Array.isArray(data?.[0])
+        ? data[0].map((seg: any) => seg?.[0] || '').join('')
+        : '';
+      const splitLines = combined.split('\n');
+      if (!combined || splitLines.length !== grp.texts.length) {
+        allOk = false;
+        break;
+      }
+      grp.indices.forEach((origIdx, j) => {
+        out[origIdx] = splitLines[j]?.trim() || out[origIdx];
+      });
+    }
+
+    if (allOk) {
+      translatedLyricsCache.set(memKey, out);
+      return out;
+    }
+  } catch {
+    // Fall back to same-origin backend translation
+  }
+
+  // 2. Fallback to same-origin backend /api/translate (script auto-detect + MyMemory / Google)
+  try {
+    const resp = await fetch('/api/translate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lines }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (Array.isArray(data.lines) && data.lines.length === lines.length) {
+        translatedLyricsCache.set(memKey, data.lines);
+        return data.lines;
+      }
+    }
+  } catch (err) {
+    console.warn('Backend lyrics translate error:', err);
+  }
+
+  return lines;
+}
+
