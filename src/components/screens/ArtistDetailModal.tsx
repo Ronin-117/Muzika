@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useMusic } from '../../context/MusicContext';
-import { ArrowLeft, Play, Users, Heart, UserPlus, Check, Loader2, Music } from 'lucide-react';
+import { ArrowLeft, Play, Users, Heart, UserPlus, Check, CheckCircle2, Loader2, Music } from 'lucide-react';
 import { OnlineMusicService } from '../../services/onlineMusicService';
 import { riplaySyncStore } from '../../services/riplaySyncStore';
 import { Song } from '../../types/music';
@@ -20,6 +20,7 @@ export const ArtistDetailModal: React.FC = () => {
     toggleLike,
     isLiked,
     hapticFeedback,
+    isSongCached,
     importedArtists,
     savedArtists,
     toggleFollowArtist,
@@ -120,6 +121,7 @@ export const ArtistDetailModal: React.FC = () => {
 
   const currentTopSongs =
     topSongs.length > 0 ? topSongs : artist.topSongs || [];
+  const cachedSongsInArtist = currentTopSongs.filter((s) => isSongCached(s.id));
   const isFollowed = isArtistFollowed(artist.id);
 
   const handleBack = () => {
@@ -215,19 +217,33 @@ export const ArtistDetailModal: React.FC = () => {
 
         {/* Top Songs */}
         <section className="space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <h2 className="text-base font-bold">Popular Songs</h2>
             {currentTopSongs.length > 0 && (
-              <button
-                onClick={() => {
-                  hapticFeedback();
-                  playSong(currentTopSongs[0], currentTopSongs);
-                }}
-                className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-bold text-white shadow-md active:scale-95 transition"
-                style={{ backgroundColor: themeColors.accent }}
-              >
-                <Play className="w-3.5 h-3.5 fill-white" /> Play All
-              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                {cachedSongsInArtist.length > 0 && (
+                  <button
+                    onClick={() => {
+                      hapticFeedback();
+                      playSong(cachedSongsInArtist[0], cachedSongsInArtist);
+                    }}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 border border-emerald-500/30 active:scale-95 transition"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Play Cached Only ({cachedSongsInArtist.length})</span>
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    hapticFeedback();
+                    playSong(currentTopSongs[0], currentTopSongs);
+                  }}
+                  className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-bold text-white shadow-md active:scale-95 transition"
+                  style={{ backgroundColor: themeColors.accent }}
+                >
+                  <Play className="w-3.5 h-3.5 fill-white" /> Play All
+                </button>
+              </div>
             )}
           </div>
 
@@ -267,13 +283,20 @@ export const ArtistDetailModal: React.FC = () => {
                           </div>
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div
-                            className={`text-sm truncate leading-tight ${
-                              isCurrent ? 'font-bold' : 'font-semibold text-white'
-                            }`}
-                            style={{ color: isCurrent ? themeColors.accent : undefined }}
-                          >
-                            {song.title}
+                          <div className="flex items-center gap-1.5">
+                            <div
+                              className={`text-sm truncate leading-tight ${
+                                isCurrent ? 'font-bold' : 'font-semibold text-white'
+                              }`}
+                              style={{ color: isCurrent ? themeColors.accent : undefined }}
+                            >
+                              {song.title}
+                            </div>
+                            {isSongCached(song.id) && (
+                              <span className="shrink-0 flex items-center text-emerald-400 bg-emerald-500/10 px-1 py-0.5 rounded">
+                                <CheckCircle2 className="w-2.5 h-2.5" />
+                              </span>
+                            )}
                           </div>
                           <div className="text-xs opacity-60 truncate mt-0.5">{song.album || artist.name}</div>
                         </div>

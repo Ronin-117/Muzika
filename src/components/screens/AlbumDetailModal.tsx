@@ -112,6 +112,7 @@ export const AlbumDetailModal: React.FC = () => {
       : liveAlbum.songs && liveAlbum.songs.length > 0
       ? liveAlbum.songs
       : selectedAlbum.songs;
+  const cachedSongsInAlbum = currentSongs.filter((s) => isSongCached(s.id));
   const saved = isAlbumSaved(selectedAlbum.id);
   const totalDuration = currentSongs.reduce((acc, s) => acc + (s.duration || 0), 0);
   const totalMins = Math.floor(totalDuration / 60);
@@ -121,10 +122,11 @@ export const AlbumDetailModal: React.FC = () => {
     setSelectedAlbum(null);
   };
 
-  const handlePlayAll = (shuffle = false) => {
+  const handlePlayAll = (shuffle = false, cachedOnly = false) => {
     hapticFeedback();
-    if (currentSongs.length === 0) return;
-    const list = shuffle ? [...currentSongs].sort(() => Math.random() - 0.5) : currentSongs;
+    const listToPlay = cachedOnly ? cachedSongsInAlbum : currentSongs;
+    if (listToPlay.length === 0) return;
+    const list = shuffle ? [...listToPlay].sort(() => Math.random() - 0.5) : listToPlay;
     playSong(list[0], list);
   };
 
@@ -201,10 +203,16 @@ export const AlbumDetailModal: React.FC = () => {
           <div className="space-y-1 max-w-xs">
             <h1 className="text-xl font-black text-white leading-tight">{liveAlbum.title}</h1>
             <p className="text-sm font-semibold opacity-75">{liveAlbum.artist}</p>
-            <div className="text-xs opacity-50 flex items-center justify-center gap-2 pt-1">
+            <div className="text-xs opacity-50 flex items-center justify-center gap-2 pt-1 flex-wrap">
               <span>{liveAlbum.year || 'Album'}</span>
               <span>•</span>
               <span>{currentSongs.length} tracks</span>
+              {cachedSongsInAlbum.length > 0 && (
+                <>
+                  <span>•</span>
+                  <span className="text-emerald-400 font-semibold">{cachedSongsInAlbum.length} cached</span>
+                </>
+              )}
               {totalMins > 0 && (
                 <>
                   <span>•</span>
@@ -276,6 +284,16 @@ export const AlbumDetailModal: React.FC = () => {
                 <span>All Cached</span>
               </div>
             )
+          )}
+
+          {cachedSongsInAlbum.length > 0 && (
+            <button
+              onClick={() => handlePlayAll(false, true)}
+              className="py-3 px-3.5 rounded-2xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 font-bold text-xs flex items-center justify-center gap-1.5 transition active:scale-95 border border-emerald-500/30"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>Play Cached Only ({cachedSongsInAlbum.length})</span>
+            </button>
           )}
         </div>
 

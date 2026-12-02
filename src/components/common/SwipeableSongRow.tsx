@@ -12,12 +12,16 @@ interface SwipeableSongRowProps {
   disabled?: boolean;
 }
 
-const SWIPE_THRESHOLD = 52;
-const FLICK_MIN_DISTANCE = 28;
-const FLICK_MAX_MS = 240;
-const FLICK_MIN_VELOCITY = 0.32;
+const SWIPE_BUFFER_PX = 24;
+const SWIPE_THRESHOLD = 68;
+const FLICK_MIN_DISTANCE = 54;
+const FLICK_MAX_MS = 220;
+const FLICK_MIN_VELOCITY = 0.48;
 const MAX_OFFSET = 114;
 const MOVE_CANCEL_PX = 6;
+const DIRECTION_LOCK_X_PX = 18;
+const DIRECTION_LOCK_Y_PX = 12;
+const HORIZONTAL_SLOPE_RATIO = 1.9;
 const LONG_PRESS_MS = 520;
 
 export const SwipeableSongRow: React.FC<SwipeableSongRowProps> = memo(({
@@ -166,30 +170,43 @@ export const SwipeableSongRow: React.FC<SwipeableSongRowProps> = memo(({
 
     if (!isTrackingRef.current) return;
 
+    const absX = Math.abs(deltaX);
+    const absY = Math.abs(deltaY);
+
     if (isHorizontalSwipeRef.current === null) {
-      if (Math.abs(deltaX) > MOVE_CANCEL_PX || Math.abs(deltaY) > MOVE_CANCEL_PX) {
-        const horizontal = Math.abs(deltaX) >= Math.abs(deltaY) * 0.8;
-        isHorizontalSwipeRef.current = horizontal;
+      // Lock as vertical scroll early if vertical movement is significant or dominates horizontal slope
+      if (absY >= DIRECTION_LOCK_Y_PX && absX < absY * HORIZONTAL_SLOPE_RATIO) {
+        isHorizontalSwipeRef.current = false;
+        isTrackingRef.current = false;
+        resetVisuals(false);
+        return;
+      }
+
+      // Require deliberate horizontal travel AND strict horizontal slope before engaging swipe
+      if (absX >= DIRECTION_LOCK_X_PX && absX >= absY * HORIZONTAL_SLOPE_RATIO && absY <= 18) {
+        isHorizontalSwipeRef.current = true;
         clearLongPressTimer();
         touchMovedRef.current = true;
-        if (!horizontal) {
-          isTrackingRef.current = false;
-          resetVisuals(false);
-          return;
-        }
       } else {
         return;
       }
     }
 
     if (isHorizontalSwipeRef.current) {
-      wasDraggedRef.current = true;
+      // Abort horizontal swipe cleanly if finger drifts into a vertical scroll arc
+      if (absY > 36 && absY > absX * 0.85) {
+        finishSwipe(true);
+        return;
+      }
+
+      wasDraggedRef.current = absX > 16;
       touchMovedRef.current = true;
       clearLongPressTimer();
-      const abs = Math.abs(deltaX);
+
       const sign = deltaX >= 0 ? 1 : -1;
-      const damped = abs <= 86 ? deltaX : sign * (86 + (abs - 86) * 0.3);
-      const clampedX = Math.max(-MAX_OFFSET, Math.min(MAX_OFFSET, damped));
+      const pastBuffer = Math.max(0, absX - SWIPE_BUFFER_PX);
+      const damped = pastBuffer <= 86 ? pastBuffer : 86 + (pastBuffer - 86) * 0.3;
+      const clampedX = pastBuffer > 0 ? sign * Math.min(MAX_OFFSET, damped) : 0;
       dragOffsetRef.current = clampedX;
 
       if (foregroundRef.current) {
@@ -197,7 +214,7 @@ export const SwipeableSongRow: React.FC<SwipeableSongRowProps> = memo(({
       }
 
       const absOffset = Math.abs(clampedX);
-      const isRight = clampedX > 0;
+      const isRight = deltaX > 0;
       const isReady = absOffset >= SWIPE_THRESHOLD;
 
       if (isReady && !thresholdHapticFiredRef.current) {
@@ -208,7 +225,7 @@ export const SwipeableSongRow: React.FC<SwipeableSongRowProps> = memo(({
       }
 
       if (bgRef.current) {
-        bgRef.current.style.opacity = String(Math.min(1, absOffset / SWIPE_THRESHOLD));
+        bgRef.current.style.opacity = absOffset > 0 ? String(Math.min(1, absOffset / SWIPE_THRESHOLD)) : '0';
         bgRef.current.style.backgroundColor = isRight
           ? isReady
             ? 'rgb(37 99 235)'
@@ -219,10 +236,10 @@ export const SwipeableSongRow: React.FC<SwipeableSongRowProps> = memo(({
       }
 
       if (leftLabelRef.current) {
-        leftLabelRef.current.style.display = isRight ? 'flex' : 'none';
+        leftLabelRef.current.style.display = isRight && absOffset > 0 ? 'flex' : 'none';
       }
       if (rightLabelRef.current) {
-        rightLabelRef.current.style.display = !isRight && clampedX !== 0 ? 'flex' : 'none';
+        rightLabelRef.current.style.display = !isRight && absOffset > 0 ? 'flex' : 'none';
       }
     }
   };
@@ -238,7 +255,7 @@ export const SwipeableSongRow: React.FC<SwipeableSongRowProps> = memo(({
 
     resetVisuals(true);
 
-    if (disabled || isLongPressRef.current || cancelled || !isHorizontalSwipeRef.current) {
+    if (disabled || isLongPressRef.current || cancelled || !isHorizontalSwipeRef.current || finalX === 0) {
       isHorizontalSwipeRef.current = null;
       return;
     }

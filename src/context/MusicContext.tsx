@@ -33,6 +33,7 @@ import { OnlineMusicService } from '../services/onlineMusicService';
 import { getSubAudibleAudioUri, audioFocusManager } from '../utils/audioWakeLock';
 import { extractDynamicPalette } from '../utils/colorExtractor';
 import { webAudioEqualizer } from '../utils/webAudioEqualizer';
+import { isSameSong } from '../components/common/PlayingBars';
 
 interface PlaybackTimeContextType {
   currentTime: number;
@@ -1044,19 +1045,51 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
   const addPlaylistToQueue = (playlistOrSongs: Playlist | Song[], mode: 'replace' | 'append' | 'next' = 'append') => {
     hapticFeedback();
-    const songs = Array.isArray(playlistOrSongs) ? playlistOrSongs : playlistOrSongs.songs;
-    if (!songs || songs.length === 0) return;
+    const rawSongs = Array.isArray(playlistOrSongs) ? playlistOrSongs : playlistOrSongs.songs;
+    if (!rawSongs || rawSongs.length === 0) return;
+
+    // Deduplicate incoming batch while preserving order
+    const songs: Song[] = [];
+    for (const s of rawSongs) {
+      if (!songs.some((existing) => isSameSong(existing, s))) {
+        songs.push(s);
+      }
+    }
 
     if (mode === 'replace') {
       playSong(songs[0], songs);
     } else if (mode === 'next') {
       setQueue((prev) => {
-        const newQ = [...prev];
-        newQ.splice(queueIndex + 1, 0, ...songs);
+        if (prev.length === 0) {
+          queueIndexRef.current = 0;
+          queueRef.current = songs;
+          return songs;
+        }
+        const curIdx = Math.max(-1, Math.min(prev.length - 1, queueIndexRef.current));
+        const head = prev.slice(0, curIdx + 1);
+        const tail = prev
+          .slice(curIdx + 1)
+          .filter((existing) => !songs.some((incoming) => isSameSong(existing, incoming)));
+        const newQ = [...head, ...songs, ...tail];
+        queueRef.current = newQ;
         return newQ;
       });
     } else {
-      setQueue((prev) => [...prev, ...songs]);
+      setQueue((prev) => {
+        if (prev.length === 0) {
+          queueIndexRef.current = 0;
+          queueRef.current = songs;
+          return songs;
+        }
+        const curIdx = Math.max(-1, Math.min(prev.length - 1, queueIndexRef.current));
+        const head = prev.slice(0, curIdx + 1);
+        const tail = prev
+          .slice(curIdx + 1)
+          .filter((existing) => !songs.some((incoming) => isSameSong(existing, incoming)));
+        const newQ = [...head, ...tail, ...songs];
+        queueRef.current = newQ;
+        return newQ;
+      });
     }
   };
 
@@ -3053,10 +3086,20 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   };
 
   // Queue actions (stable callbacks using queueIndexRef so SwipeableSongRow updates in 1 frame)
+  // Both remove any existing copies in the upcoming queue tail so only the newly placed single entry stays
   const addToQueue = useCallback((song: Song) => {
     hapticFeedback();
     setQueue((prev) => {
-      const updated = [...prev, song];
+      if (prev.length === 0) {
+        queueIndexRef.current = 0;
+        const single = [song];
+        queueRef.current = single;
+        return single;
+      }
+      const curIdx = Math.max(-1, Math.min(prev.length - 1, queueIndexRef.current));
+      const head = prev.slice(0, curIdx + 1);
+      const tail = prev.slice(curIdx + 1).filter((s) => !isSameSong(s, song));
+      const updated = [...head, ...tail, song];
       queueRef.current = updated;
       return updated;
     });
@@ -3065,9 +3108,16 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   const playNextInQueue = useCallback((song: Song) => {
     hapticFeedback();
     setQueue((prev) => {
-      const newQ = [...prev];
-      const insertAt = Math.min(newQ.length, Math.max(0, queueIndexRef.current + 1));
-      newQ.splice(insertAt, 0, song);
+      if (prev.length === 0) {
+        queueIndexRef.current = 0;
+        const single = [song];
+        queueRef.current = single;
+        return single;
+      }
+      const curIdx = Math.max(-1, Math.min(prev.length - 1, queueIndexRef.current));
+      const head = prev.slice(0, curIdx + 1);
+      const tail = prev.slice(curIdx + 1).filter((s) => !isSameSong(s, song));
+      const newQ = [...head, song, ...tail];
       queueRef.current = newQ;
       return newQ;
     });
