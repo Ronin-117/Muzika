@@ -57,3 +57,10 @@ jobs:
             ${{ steps.docker_prep.outputs.username }}/muzika:${{ steps.app_version.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Trigger Megham PaaS Redeploy
+        if: success()
+        run: |
+          curl -sf -X POST "https://megham-dev.duckdns.org/api/webhooks/redeploy" \
+            -H "X-Deploy-Key: ${{ secrets.MEGHAM_DEPLOY_KEY }}"
+
