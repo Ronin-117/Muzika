@@ -61,6 +61,6 @@ jobs:
       - name: Trigger Megham PaaS Redeploy
         if: success()
         run: |
-          curl -sf -X POST "https://megham-dev.duckdns.org/api/webhooks/redeploy" \
+          curl -fvS -X POST "https://megham-dev.duckdns.org/api/webhooks/redeploy" \
             -H "X-Deploy-Key: ${{ secrets.MEGHAM_DEPLOY_KEY }}"
 
