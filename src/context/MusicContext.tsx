@@ -34,6 +34,7 @@ import { getSubAudibleAudioUri, audioFocusManager } from '../utils/audioWakeLock
 import { extractDynamicPalette } from '../utils/colorExtractor';
 import { webAudioEqualizer } from '../utils/webAudioEqualizer';
 import { isSameSong } from '../components/common/PlayingBars';
+import { localFolderService } from '../services/localFolderService';
 
 interface PlaybackTimeContextType {
   currentTime: number;
@@ -220,8 +221,18 @@ interface MusicContextType {
   // Haptic Feedback helper
   hapticFeedback: () => void;
 
-  // Local audio import
+  // Local audio import & Persistent Device Folders
   addLocalSongs: (songs: Song[]) => void;
+  localFoldersEnabled: boolean;
+  setLocalFoldersEnabled: (enabled: boolean) => void;
+  localFolderAlbums: Album[];
+  isScanningLocalFolders: boolean;
+  localFolderScanMessage: string | null;
+  addLocalFolderViaPicker: () => Promise<'added' | 'updated' | 'cancelled' | 'unsupported' | 'restricted' | 'error'>;
+  importLocalFilesAsFolder: (files: FileList | File[], folderName?: string) => Promise<Album | null>;
+  rescanLocalFolder: (folderId: string) => Promise<Album | null>;
+  removeLocalFolder: (folderId: string) => Promise<void>;
+  renameLocalFolder: (folderId: string, newName: string) => Promise<Album | null>;
 
   // Offline Caching & IndexedDB (RiPlay feature)
   cachedSongIds: Set<string>;
@@ -229,7 +240,7 @@ interface MusicContextType {
   cachedTracks: CachedTrackRecord[];
   isSongCached: (songId: string) => boolean;
   isSongCaching: (songId: string) => boolean;
-  getSongCoverUrl: (song?: { id?: string; thumbnailUrl?: string } | null) => string;
+  getSongCoverUrl: (song?: { id?: string; thumbnailUrl?: string; localFolderId?: string; albumId?: string } | null) => string;
   cacheSong: (song: Song, audioBlob?: Blob, silent?: boolean) => Promise<boolean>;
   removeCachedSong: (songId: string) => Promise<boolean>;
   clearOfflineCache: () => Promise<boolean>;
@@ -760,6 +771,29 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         }
       } catch {}
     })();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Persistent Device Music Folders (Saved in IndexedDB, toggled in Library -> Local Files)
+  const [localFoldersEnabled, setLocalFoldersEnabledState] = useState<boolean>(() =>
+    StorageService.getLocalFoldersEnabled()
+  );
+  const [localFolderAlbums, setLocalFolderAlbums] = useState<Album[]>([]);
+  const [isScanningLocalFolders, setIsScanningLocalFolders] = useState<boolean>(false);
+  const [localFolderScanMessage, setLocalFolderScanMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    localFolderService
+      .getFolderAlbums()
+      .then((albums) => {
+        if (mounted && albums.length > 0) {
+          setLocalFolderAlbums(albums);
+        }
+      })
+      .catch(() => {});
     return () => {
       mounted = false;
     };
@@ -2276,8 +2310,12 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     (async () => {
       let resolvedDataUrl: string | null = null;
 
-      // 1. Offline/cached artwork blob from IndexedDB first (works 100% offline & avoids blob: URL IPC rejection)
-      const cachedBlob = await offlineCacheService.getCachedCoverBlob(currentSong.id);
+      // 1. Offline/cached or embedded local folder artwork blob from IndexedDB first (works 100% offline & avoids blob: URL IPC rejection)
+      const cachedBlob =
+        (await offlineCacheService.getCachedCoverBlob(currentSong.id)) ||
+        (currentSong.source === 'local' || currentSong.localFolderId
+          ? await localFolderService.getCoverBlob(currentSong)
+          : null);
       if (cancelled) return;
       if (cachedBlob) {
         resolvedDataUrl = await blobToJpegDataUrl(cachedBlob);
@@ -2686,9 +2724,48 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     setDuration(song.duration || 180);
     setIsPlaying(true);
 
-    // Check if track has a cached real audio blob in IndexedDB
-    const cachedData = await offlineCacheService.getCachedTrackAudioUrl(song.id);
+    // 0. Check if track belongs to a persistent Local Device Folder (IDB handle or stored file)
+    const isLocalTrack = song.source === 'local' || song.id.startsWith('local-');
+    const localData = isLocalTrack
+      ? await localFolderService.resolveLocalSongAudioUrl(song)
+      : null;
     if (playRequestIdRef.current !== reqId) {
+      if (localData?.audioUrl) {
+        try {
+          URL.revokeObjectURL(localData.audioUrl);
+        } catch {}
+      }
+      return;
+    }
+    if (userPausedRef.current) {
+      isTransitioningRef.current = false;
+      if (localData?.audioUrl) {
+        try {
+          URL.revokeObjectURL(localData.audioUrl);
+        } catch {}
+      }
+      setIsPlaying(false);
+      return;
+    }
+
+    if (localData?.needsPermission) {
+      isTransitioningRef.current = false;
+      audioFocusManager.stop();
+      setIsPlaying(false);
+      showToast(`Tap Rescan on "${localData.folderName || 'folder'}" to allow device file access`);
+      return;
+    }
+
+    // Check if track has a cached real audio blob in IndexedDB
+    const cachedData = localData?.audioUrl
+      ? null
+      : await offlineCacheService.getCachedTrackAudioUrl(song.id);
+    if (playRequestIdRef.current !== reqId) {
+      if (localData?.audioUrl) {
+        try {
+          URL.revokeObjectURL(localData.audioUrl);
+        } catch {}
+      }
       if (cachedData?.audioUrl) {
         try {
           URL.revokeObjectURL(cachedData.audioUrl);
@@ -2698,6 +2775,11 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }
     if (userPausedRef.current) {
       isTransitioningRef.current = false;
+      if (localData?.audioUrl) {
+        try {
+          URL.revokeObjectURL(localData.audioUrl);
+        } catch {}
+      }
       if (cachedData?.audioUrl) {
         try {
           URL.revokeObjectURL(cachedData.audioUrl);
@@ -2712,8 +2794,37 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       webAudioEqualizer.ensureActive(htmlAudioRef.current, equalizerSettingsRef.current);
     }
 
-    // 1. If cached real audio is available, play via native HTML5 <audio>
-    if (cachedData && cachedData.audioUrl) {
+    // 1a. If persistent local folder audio resolved cleanly, play immediately via HTML5 <audio>
+    if (localData && localData.audioUrl) {
+      recordPlay(song);
+      activeEngineRef.current = 'html';
+      lastBlobUrlRef.current = localData.audioUrl;
+      if (localData.coverUrl) {
+        const hydratedSong = { ...song, thumbnailUrl: localData.coverUrl };
+        setCurrentSong(hydratedSong);
+        currentSongRef.current = hydratedSong;
+      }
+      if (ytControllerRef.current) ytControllerRef.current.pause();
+      isTransitioningRef.current = false;
+      if (htmlAudioRef.current) {
+        webAudioEqualizer.ensureActive(htmlAudioRef.current, equalizerSettingsRef.current);
+        htmlAudioRef.current.src = localData.audioUrl;
+        if (startPos > 0) {
+          try {
+            htmlAudioRef.current.currentTime = startPos;
+          } catch {}
+        }
+        htmlAudioRef.current.play().catch(() => {});
+        silentKeepAliveRef.current?.play().catch(() => {});
+      }
+    } else if (song.localFolderId && (!song.streamUrl || !song.streamUrl.startsWith('blob:'))) {
+      isTransitioningRef.current = false;
+      audioFocusManager.stop();
+      setIsPlaying(false);
+      showToast('Local file is unavailable or moved — tap Rescan on the folder');
+      return;
+    } else if (cachedData && cachedData.audioUrl) {
+      // 1b. If cached real audio is available, play via native HTML5 <audio>
       recordPlay(song);
       activeEngineRef.current = 'html';
       lastBlobUrlRef.current = cachedData.audioUrl;
@@ -2837,7 +2948,7 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }
 
     // Auto-cache real audio stream in background ONLY when enabled, online, not already cached,
-    // and playing via direct HTML5 audio stream (YouTube-iframe-only fallback tracks have no downloadable stream)
+    // and playing via direct HTML5 audio stream (skip local device files and iframe fallback tracks)
     const isAlreadyCached = !!(cachedData && cachedData.audioUrl);
     const isOnline = typeof navigator === 'undefined' || navigator.onLine;
     if (
@@ -2845,7 +2956,8 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       !isAlreadyCached &&
       isOnline &&
       activeEngineRef.current === 'html' &&
-      !!song.streamUrl
+      !!song.streamUrl &&
+      song.source !== 'local'
     ) {
       offlineCacheService.cacheSong(song).catch(() => {});
     }
@@ -3318,9 +3430,16 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     return cachingSongIds.has(songId);
   };
 
-  const getSongCoverUrl = (song?: { id?: string; thumbnailUrl?: string } | null): string => {
+  const getSongCoverUrl = (
+    song?: { id?: string; thumbnailUrl?: string; localFolderId?: string; albumId?: string } | null
+  ): string => {
     if (!song) return '';
     if (song.id) {
+      const localCover = localFolderService.getCoverUrlSync(
+        song.id,
+        song.localFolderId || song.albumId
+      );
+      if (localCover) return localCover;
       const offlineCover = offlineCacheService.getCachedCoverUrl(song.id);
       if (offlineCover) return offlineCover;
     }
@@ -3432,6 +3551,145 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     const combined = [...songs, ...existing];
     StorageService.saveLocalSongs(combined);
     setQueue((prev) => [...songs, ...prev]);
+  };
+
+  const setLocalFoldersEnabled = (enabled: boolean) => {
+    hapticFeedback();
+    setLocalFoldersEnabledState(enabled);
+    StorageService.saveLocalFoldersEnabled(enabled);
+    if (enabled) {
+      localFolderService
+        .getFolderAlbums()
+        .then((albums) => setLocalFolderAlbums(albums))
+        .catch(() => {});
+    }
+  };
+
+  const upsertLocalFolderAlbum = (album: Album) => {
+    setLocalFolderAlbums((prev) => [album, ...prev.filter((a) => a.id !== album.id)]);
+  };
+
+  const addLocalFolderViaPicker = async (): Promise<
+    'added' | 'updated' | 'cancelled' | 'unsupported' | 'restricted' | 'error'
+  > => {
+    hapticFeedback();
+    if (!localFolderService.isDirectoryPickerSupported()) {
+      return 'unsupported';
+    }
+
+    setIsScanningLocalFolders(true);
+    setLocalFolderScanMessage('Waiting for folder selection...');
+    try {
+      const res = await localFolderService.addFolderViaDirectoryPicker((msg) => {
+        setLocalFolderScanMessage(msg);
+      });
+      if (!res) return 'cancelled';
+      upsertLocalFolderAlbum(res.album);
+      if (!localFoldersEnabled) {
+        setLocalFoldersEnabledState(true);
+        StorageService.saveLocalFoldersEnabled(true);
+      }
+      showToast(
+        res.isDuplicateUpdated
+          ? `Updated "${res.album.title}" (${res.addedCount} tracks)`
+          : `Added folder "${res.album.title}" (${res.addedCount} tracks)`
+      );
+      return res.isDuplicateUpdated ? 'updated' : 'added';
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return 'cancelled';
+      if (err?.message === 'DIRECTORY_PICKER_UNSUPPORTED') return 'unsupported';
+      if (err?.name === 'SecurityError' || /system|restricted|sensitive/i.test(err?.message || '')) {
+        showToast('System folder restricted — use Standard Folder Import instead');
+        return 'restricted';
+      }
+      showToast(err?.message || 'Could not scan selected folder');
+      return 'error';
+    } finally {
+      setIsScanningLocalFolders(false);
+      setLocalFolderScanMessage(null);
+    }
+  };
+
+  const importLocalFilesAsFolder = async (
+    files: FileList | File[],
+    folderName?: string
+  ): Promise<Album | null> => {
+    hapticFeedback();
+    if (!files || files.length === 0) return null;
+    setIsScanningLocalFolders(true);
+    setLocalFolderScanMessage('Scanning selected folder...');
+    try {
+      const res = await localFolderService.importFilesAsFolder(
+        files,
+        folderName,
+        (msg) => setLocalFolderScanMessage(msg)
+      );
+      if (!res) return null;
+      upsertLocalFolderAlbum(res.album);
+      if (!localFoldersEnabled) {
+        setLocalFoldersEnabledState(true);
+        StorageService.saveLocalFoldersEnabled(true);
+      }
+      showToast(
+        res.skippedCount && res.skippedCount > 0
+          ? `Added "${res.album.title}" (${res.addedCount} saved, ${res.skippedCount} skipped)`
+          : `Added "${res.album.title}" (${res.addedCount} tracks)`
+      );
+      return res.album;
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to import folder');
+      return null;
+    } finally {
+      setIsScanningLocalFolders(false);
+      setLocalFolderScanMessage(null);
+    }
+  };
+
+  const rescanLocalFolder = async (folderId: string): Promise<Album | null> => {
+    hapticFeedback();
+    setIsScanningLocalFolders(true);
+    setLocalFolderScanMessage('Rescanning folder...');
+    try {
+      const updated = await localFolderService.rescanFolder(folderId, true);
+      if (updated) {
+        upsertLocalFolderAlbum(updated);
+        showToast(`Rescanned "${updated.title}" (${updated.songs.length} tracks)`);
+      }
+      return updated;
+    } catch (err: any) {
+      if (err?.message === 'PERMISSION_DENIED') {
+        showToast('Folder access denied — please allow read permission');
+      } else {
+        showToast(err?.message || 'Could not rescan folder');
+      }
+      return null;
+    } finally {
+      setIsScanningLocalFolders(false);
+      setLocalFolderScanMessage(null);
+    }
+  };
+
+  const removeLocalFolder = async (folderId: string): Promise<void> => {
+    hapticFeedback();
+    await localFolderService.removeFolder(folderId);
+    setLocalFolderAlbums((prev) => prev.filter((a) => a.id !== folderId));
+    if (selectedAlbum?.id === folderId) {
+      setSelectedAlbum(null);
+    }
+    showToast('Removed local folder');
+  };
+
+  const renameLocalFolder = async (folderId: string, newName: string): Promise<Album | null> => {
+    hapticFeedback();
+    const updated = await localFolderService.renameFolder(folderId, newName);
+    if (updated) {
+      upsertLocalFolderAlbum(updated);
+      if (selectedAlbum?.id === folderId) {
+        setSelectedAlbum(updated);
+      }
+      showToast(`Renamed folder to "${updated.title}"`);
+    }
+    return updated;
   };
 
   const isArtistFollowed = (artistId: string) => {
@@ -4351,6 +4609,16 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
           themeColors,
           hapticFeedback,
           addLocalSongs,
+          localFoldersEnabled,
+          setLocalFoldersEnabled,
+          localFolderAlbums,
+          isScanningLocalFolders,
+          localFolderScanMessage,
+          addLocalFolderViaPicker,
+          importLocalFilesAsFolder,
+          rescanLocalFolder,
+          removeLocalFolder,
+          renameLocalFolder,
           cachedSongIds,
           cachingSongIds,
           cachedTracks,

@@ -26,6 +26,7 @@ const STORAGE_KEYS = {
   LYRICS_STYLE: 'muzika_lyrics_style',
   QUIET_TAGGED_IDS: 'muzika_quiet_tagged_ids',
   QUIET_MODE_ACTIVE: 'muzika_quiet_mode_active',
+  LOCAL_FOLDERS_ENABLED: 'muzika_local_folders_enabled',
 };
 
 export const DEFAULT_EQUALIZER: EqualizerSettings = {
@@ -476,6 +477,20 @@ export class StorageService {
   static saveQuietModeActive(active: boolean): void {
     try {
       localStorage.setItem(STORAGE_KEYS.QUIET_MODE_ACTIVE, String(active));
+    } catch {}
+  }
+
+  static getLocalFoldersEnabled(): boolean {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.LOCAL_FOLDERS_ENABLED) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  static saveLocalFoldersEnabled(enabled: boolean): void {
+    try {
+      localStorage.setItem(STORAGE_KEYS.LOCAL_FOLDERS_ENABLED, String(enabled));
     } catch {}
   }
 

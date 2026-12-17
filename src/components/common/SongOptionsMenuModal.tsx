@@ -44,6 +44,9 @@ export const SongOptionsMenuModal: React.FC = () => {
     getSongCoverUrl,
     isQuietTagged,
     toggleQuietTag,
+    localFolderAlbums,
+    savedAlbums,
+    importedAlbums,
     themeColors,
     hapticFeedback,
     showToast,
@@ -57,6 +60,7 @@ export const SongOptionsMenuModal: React.FC = () => {
   const liked = isLiked(song.id);
   const cached = isSongCached(song.id);
   const quietTagged = isQuietTagged(song.id);
+  const isLocalFolderSong = song.source === 'local' || !!song.localFolderId;
 
   const handleClose = () => {
     hapticFeedback();
@@ -152,7 +156,17 @@ export const SongOptionsMenuModal: React.FC = () => {
 
   const handleGoToAlbum = () => {
     hapticFeedback();
-    if (song.album) {
+    const targetAlbumId = song.localFolderId || song.albumId;
+    const matchedAlbum =
+      (targetAlbumId && localFolderAlbums.find((a) => a.id === targetAlbumId)) ||
+      (targetAlbumId && savedAlbums.find((a) => a.id === targetAlbumId)) ||
+      (targetAlbumId && importedAlbums.find((a) => a.id === targetAlbumId)) ||
+      (song.album && savedAlbums.find((a) => a.title === song.album)) ||
+      (song.album && importedAlbums.find((a) => a.title === song.album));
+
+    if (matchedAlbum) {
+      setSelectedAlbum(matchedAlbum);
+    } else if (song.album) {
       setSelectedAlbum({
         id: song.albumId || `album-${song.album}`,
         title: song.album,
@@ -217,34 +231,38 @@ export const SongOptionsMenuModal: React.FC = () => {
 
         {/* Options List */}
         <div className="space-y-1 text-xs font-medium max-h-80 overflow-y-auto pr-1 no-scrollbar">
-          <button
-            onClick={handleAutoSync}
-            disabled={isAutoSyncing}
-            className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-left transition disabled:opacity-60"
-          >
-            <span className="flex items-center gap-3">
-              {isAutoSyncing ? (
-                <Loader2 className="w-4 h-4 text-emerald-400 animate-spin" />
-              ) : (
-                <RefreshCw className="w-4 h-4 text-emerald-400" />
-              )}
-              <span className="font-bold text-emerald-300">Auto Sync &amp; Play</span>
-            </span>
-            <span className="text-[10px] opacity-60">Auto-fix track</span>
-          </button>
+          {!isLocalFolderSong && (
+            <>
+              <button
+                onClick={handleAutoSync}
+                disabled={isAutoSyncing}
+                className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-left transition disabled:opacity-60"
+              >
+                <span className="flex items-center gap-3">
+                  {isAutoSyncing ? (
+                    <Loader2 className="w-4 h-4 text-emerald-400 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-4 h-4 text-emerald-400" />
+                  )}
+                  <span className="font-bold text-emerald-300">Auto Sync &amp; Play</span>
+                </span>
+                <span className="text-[10px] opacity-60">Auto-fix track</span>
+              </button>
 
-          <button
-            onClick={handleOpenManualSync}
-            className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-white/5 hover:bg-white/15 text-left transition"
-          >
-            <span className="flex items-center gap-3">
-              <SearchCheck className="w-4 h-4 text-cyan-400" />
-              <span className="font-bold text-white">Sync Manually</span>
-            </span>
-            <span className="text-[10px] opacity-60">Test &amp; choose</span>
-          </button>
+              <button
+                onClick={handleOpenManualSync}
+                className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-white/5 hover:bg-white/15 text-left transition"
+              >
+                <span className="flex items-center gap-3">
+                  <SearchCheck className="w-4 h-4 text-cyan-400" />
+                  <span className="font-bold text-white">Sync Manually</span>
+                </span>
+                <span className="text-[10px] opacity-60">Test &amp; choose</span>
+              </button>
 
-          <div className="h-px bg-white/10 my-1.5" />
+              <div className="h-px bg-white/10 my-1.5" />
+            </>
+          )}
 
           <button
             onClick={handlePlayNext}
@@ -294,22 +312,24 @@ export const SongOptionsMenuModal: React.FC = () => {
             <span>{liked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}</span>
           </button>
 
-          <button
-            onClick={handleToggleCache}
-            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-white/10 text-left transition"
-          >
-            {cached ? (
-              <>
-                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                <span>Remove Offline Storage</span>
-              </>
-            ) : (
-              <>
-                <DownloadCloud className="w-4 h-4 text-cyan-400" />
-                <span>Download for Offline Listening</span>
-              </>
-            )}
-          </button>
+          {!isLocalFolderSong && (
+            <button
+              onClick={handleToggleCache}
+              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-white/10 text-left transition"
+            >
+              {cached ? (
+                <>
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  <span>Remove Offline Storage</span>
+                </>
+              ) : (
+                <>
+                  <DownloadCloud className="w-4 h-4 text-cyan-400" />
+                  <span>Download for Offline Listening</span>
+                </>
+              )}
+            </button>
+          )}
 
           <button
             onClick={handleStatsForNerds}

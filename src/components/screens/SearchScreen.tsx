@@ -61,6 +61,8 @@ export const SearchScreen: React.FC = () => {
     isArtistFollowed,
     toggleFollowArtist,
     setSongOptionsMenuTarget,
+    localFoldersEnabled,
+    localFolderAlbums,
   } = useMusic();
 
   const [query, setQuery] = useState('');
@@ -219,11 +221,20 @@ export const SearchScreen: React.FC = () => {
         if (!map.has(s.id)) map.set(s.id, s);
       }
     }
+    if (localFoldersEnabled) {
+      for (let i = 0; i < localFolderAlbums.length; i++) {
+        const songs = localFolderAlbums[i].songs;
+        for (let j = 0; j < songs.length; j++) {
+          const s = songs[j];
+          if (!map.has(s.id)) map.set(s.id, s);
+        }
+      }
+    }
     return Array.from(map.values()).map((song) => ({
       song,
       searchText: `${song.title || ''} ${song.artist || ''} ${song.album || ''}`.toLowerCase(),
     }));
-  }, [likedSongs, playlists]);
+  }, [likedSongs, playlists, localFoldersEnabled, localFolderAlbums]);
 
   const localArtistsIndex = useMemo(() => {
     const map = new Map<string, Artist>();
@@ -239,11 +250,14 @@ export const SearchScreen: React.FC = () => {
     const map = new Map<string, Album>();
     savedAlbums.forEach((a) => map.set(a.id, a));
     importedAlbums.forEach((a) => map.set(a.id, a));
+    if (localFoldersEnabled) {
+      localFolderAlbums.forEach((a) => map.set(a.id, a));
+    }
     return Array.from(map.values()).map((album) => ({
       album,
       searchText: `${album.title || ''} ${album.artist || ''}`.toLowerCase(),
     }));
-  }, [savedAlbums, importedAlbums]);
+  }, [savedAlbums, importedAlbums, localFoldersEnabled, localFolderAlbums]);
 
   // Fast deferred filtering over pre-indexed arrays (<1ms even with 5k imported tracks)
   const localMatchedSongs = useMemo(() => {

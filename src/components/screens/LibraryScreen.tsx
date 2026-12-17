@@ -20,8 +20,14 @@ import {
   UserPlus,
   UserCheck,
   FileDown,
+  FolderPlus,
+  RefreshCw,
+  FolderOpen,
+  Loader2,
+  AlertCircle,
 } from 'lucide-react';
 import { Song, Artist, Album } from '../../types/music';
+import { localFolderService } from '../../services/localFolderService';
 import { SwipeableSongRow } from '../common/SwipeableSongRow';
 import { PlayingBars, isSameSong } from '../common/PlayingBars';
 
@@ -60,6 +66,15 @@ export const LibraryScreen: React.FC = () => {
     isAlbumSaved,
     addPlaylistToQueue,
     getSongCoverUrl,
+    localFoldersEnabled,
+    setLocalFoldersEnabled,
+    localFolderAlbums,
+    isScanningLocalFolders,
+    localFolderScanMessage,
+    addLocalFolderViaPicker,
+    importLocalFilesAsFolder,
+    rescanLocalFolder,
+    removeLocalFolder,
   } = useMusic();
 
   const [activeSubTab, setActiveSubTab] = useState<
@@ -68,10 +83,21 @@ export const LibraryScreen: React.FC = () => {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
+  const [showFallbackImportBanner, setShowFallbackImportBanner] = useState(false);
+  const [confirmRemoveFolderId, setConfirmRemoveFolderId] = useState<string | null>(null);
 
   useBackHandler(showCreateModal, () => setShowCreateModal(false));
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const multiFilesAsAlbumInputRef = useRef<HTMLInputElement | null>(null);
+
+  React.useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute('webkitdirectory', '');
+      folderInputRef.current.setAttribute('directory', '');
+    }
+  }, [activeSubTab, localFoldersEnabled]);
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -153,6 +179,47 @@ export const LibraryScreen: React.FC = () => {
     if (importedSongs.length > 0) {
       playSong(importedSongs[0], importedSongs);
     }
+    e.target.value = '';
+  };
+
+  const handleFolderFallbackChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (files && files.length > 0) {
+      setShowFallbackImportBanner(false);
+      await importLocalFilesAsFolder(files);
+    }
+    e.target.value = '';
+  };
+
+  const handleAddFolderAction = async () => {
+    hapticFeedback();
+    setShowFallbackImportBanner(false);
+    if (localFolderService.isDirectoryPickerSupported()) {
+      const outcome = await addLocalFolderViaPicker();
+      if (outcome === 'unsupported' || outcome === 'restricted') {
+        setShowFallbackImportBanner(true);
+      }
+    } else {
+      folderInputRef.current?.click();
+    }
+  };
+
+  const handleToggleLocalFolders = async () => {
+    const next = !localFoldersEnabled;
+    setLocalFoldersEnabled(next);
+    setConfirmRemoveFolderId(null);
+    if (next && localFolderAlbums.length === 0) {
+      if (localFolderService.isDirectoryPickerSupported()) {
+        const outcome = await addLocalFolderViaPicker();
+        if (outcome === 'unsupported' || outcome === 'restricted') {
+          setShowFallbackImportBanner(true);
+        }
+      } else {
+        setTimeout(() => {
+          folderInputRef.current?.click();
+        }, 0);
+      }
+    }
   };
 
   const handleExportSingleTrack = (record: any) => {
@@ -182,7 +249,14 @@ export const LibraryScreen: React.FC = () => {
           { id: 'artists', label: `Artists (${allArtists.length})`, icon: Users },
           { id: 'albums', label: `Albums (${allAlbums.length})`, icon: Disc },
           { id: 'history', label: 'History', icon: History },
-          { id: 'local', label: 'Local Files', icon: HardDrive },
+          {
+            id: 'local',
+            label:
+              localFoldersEnabled && localFolderAlbums.length > 0
+                ? `Local Files (${localFolderAlbums.length})`
+                : 'Local Files',
+            icon: HardDrive,
+          },
           { id: 'blacklist', label: 'Blacklist', icon: Ban },
         ].map(({ id, label, icon: Icon }) => {
           const isActive = activeSubTab === id;
@@ -652,35 +726,273 @@ export const LibraryScreen: React.FC = () => {
       {/* 6. LOCAL FILES SUBTAB */}
       {activeSubTab === 'local' && (
         <section className="space-y-4">
-          <div className="p-4 rounded-3xl bg-white/5 border border-white/10 text-center space-y-3">
-            <div
-              className="w-12 h-12 rounded-2xl mx-auto flex items-center justify-center text-white shadow-lg"
-              style={{ backgroundColor: themeColors.accent }}
-            >
-              <HardDrive className="w-6 h-6" />
-            </div>
-            <div>
-              <h3 className="text-sm font-bold">Play Local Audio Files</h3>
-              <p className="text-xs opacity-60 max-w-xs mx-auto mt-1">
-                Select MP3, FLAC, M4A, or WAV tracks from your phone or device to play them offline inside Muzika.
-              </p>
+          {/* Hidden Pickers */}
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            onChange={handleFolderFallbackChange}
+            className="hidden"
+          />
+          <input
+            ref={multiFilesAsAlbumInputRef}
+            type="file"
+            multiple
+            accept="audio/*,.mp3,.m4a,.wav,.flac,.ogg,.opus,.aac"
+            onChange={handleFolderFallbackChange}
+            className="hidden"
+          />
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept="audio/*,.mp3,.m4a,.wav,.flac,.ogg,.opus,.aac"
+            onChange={handleFileChange}
+            className="hidden"
+          />
+
+          {/* Device Music Folders Master Toggle Card */}
+          <div className="p-4 rounded-3xl bg-white/5 border border-white/10 space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div
+                  className="w-11 h-11 rounded-2xl flex items-center justify-center text-white shadow-lg shrink-0"
+                  style={{ backgroundColor: localFoldersEnabled ? themeColors.accent : 'rgba(255,255,255,0.08)' }}
+                >
+                  <FolderOpen className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-white leading-tight">Device Music Folders</h3>
+                  <p className="text-[11px] opacity-60 mt-0.5 leading-snug">
+                    {localFoldersEnabled
+                      ? 'Select folders from your phone or SD card — saved here like albums.'
+                      : 'Turn on to add folders from your phone or SD card and play them anytime.'}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={localFoldersEnabled}
+                onClick={handleToggleLocalFolders}
+                className={`relative w-12 h-7 rounded-full transition-colors shrink-0 p-1 ${
+                  localFoldersEnabled ? '' : 'bg-white/15'
+                }`}
+                style={{ backgroundColor: localFoldersEnabled ? themeColors.accent : undefined }}
+                title={localFoldersEnabled ? 'Disable Device Music Folders' : 'Enable Device Music Folders'}
+              >
+                <span
+                  className={`block w-5 h-5 rounded-full bg-white shadow-md transition-transform ${
+                    localFoldersEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
             </div>
 
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              accept="audio/*,.mp3,.m4a,.wav,.flac"
-              onChange={handleFileChange}
-              className="hidden"
-            />
+            {localFoldersEnabled && (
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  onClick={handleAddFolderAction}
+                  disabled={isScanningLocalFolders}
+                  className="flex-1 py-2.5 px-3.5 rounded-xl text-white font-bold text-xs flex items-center justify-center gap-2 shadow-md transition active:scale-95 disabled:opacity-50"
+                  style={{ backgroundColor: themeColors.accent }}
+                >
+                  {isScanningLocalFolders ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <FolderPlus className="w-4 h-4" />
+                  )}
+                  <span>{localFolderAlbums.length > 0 ? 'Add Another Folder' : 'Select Music Folder'}</span>
+                </button>
 
+                <button
+                  onClick={() => {
+                    hapticFeedback();
+                    multiFilesAsAlbumInputRef.current?.click();
+                  }}
+                  disabled={isScanningLocalFolders}
+                  className="py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-white/90 font-semibold text-xs flex items-center gap-1.5 transition active:scale-95 border border-white/10 disabled:opacity-50"
+                  title="Pick multiple audio files as a saved folder album"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Files</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Live Scanning Status */}
+          {isScanningLocalFolders && (
+            <div className="px-3.5 py-2.5 rounded-2xl bg-cyan-500/10 border border-cyan-500/25 flex items-center gap-2.5 text-xs text-cyan-200">
+              <Loader2 className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
+              <span className="truncate font-medium">
+                {localFolderScanMessage || 'Scanning audio files & metadata...'}
+              </span>
+            </div>
+          )}
+
+          {/* Restricted / Fallback Picker Helper for Android Scoped Storage */}
+          {localFoldersEnabled && showFallbackImportBanner && (
+            <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/25 space-y-2.5">
+              <div className="flex items-start gap-2 text-xs text-amber-200">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="leading-snug">
+                  Android blocked direct access to that system folder. Use the standard picker below to save the folder into Muzika cleanly:
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => {
+                    hapticFeedback();
+                    setShowFallbackImportBanner(false);
+                    folderInputRef.current?.click();
+                  }}
+                  className="flex-1 py-2 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-bold text-xs transition"
+                >
+                  Standard Folder Picker
+                </button>
+                <button
+                  onClick={() => {
+                    hapticFeedback();
+                    setShowFallbackImportBanner(false);
+                    multiFilesAsAlbumInputRef.current?.click();
+                  }}
+                  className="py-2 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-white font-semibold text-xs transition"
+                >
+                  Pick Audio Files
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Saved Folder Albums Grid */}
+          {localFoldersEnabled && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between px-0.5">
+                <h2 className="text-sm font-bold flex items-center gap-2">
+                  <Disc className="w-4 h-4 text-emerald-400" />
+                  <span>Saved Folders ({localFolderAlbums.length})</span>
+                </h2>
+                {localFolderAlbums.length > 0 && (
+                  <span className="text-[10px] opacity-50">Works offline like albums</span>
+                )}
+              </div>
+
+              {localFolderAlbums.length === 0 ? (
+                <div className="p-7 text-center text-xs opacity-55 bg-white/5 rounded-2xl border border-white/5 space-y-1.5">
+                  <FolderOpen className="w-8 h-8 mx-auto opacity-35" />
+                  <div className="font-semibold text-white/80">No folders added yet</div>
+                  <p className="opacity-70">
+                    Tap "Select Music Folder" above to pick a folder from your phone storage or SD card.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3">
+                  {localFolderAlbums.map((album) => {
+                    const isConfirmingRemove = confirmRemoveFolderId === album.id;
+                    return (
+                      <div
+                        key={album.id}
+                        onClick={() => {
+                          hapticFeedback();
+                          setConfirmRemoveFolderId(null);
+                          setSelectedAlbum(album);
+                        }}
+                        className="p-3 rounded-2xl bg-white/5 hover:bg-white/10 transition cursor-pointer border border-white/5 space-y-2 group relative"
+                      >
+                        <div className="relative w-full aspect-square rounded-xl overflow-hidden shadow-lg bg-black/30">
+                          <img
+                            src={album.coverUrl}
+                            alt={album.title}
+                            className="w-full h-full object-cover group-hover:scale-105 transition"
+                          />
+                          <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 flex items-center justify-center transition">
+                            <Play className="w-6 h-6 fill-white text-white" />
+                          </div>
+
+                          <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-md text-[9px] font-bold text-white/85 flex items-center gap-1">
+                            <HardDrive className="w-2.5 h-2.5 text-emerald-400" />
+                            {album.localSourceMode === 'handle' ? 'Device' : 'Saved'}
+                          </span>
+
+                          <div
+                            className="absolute top-1.5 right-1.5 flex items-center gap-1"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {album.localSourceMode === 'handle' && (
+                              <button
+                                onClick={() => rescanLocalFolder(album.id)}
+                                disabled={isScanningLocalFolders}
+                                className="p-1.5 rounded-full bg-black/55 backdrop-blur-md text-white/80 hover:text-cyan-300 hover:bg-black/75 transition"
+                                title="Rescan folder for changes"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                              </button>
+                            )}
+                            <button
+                              onClick={() => {
+                                if (isConfirmingRemove) {
+                                  setConfirmRemoveFolderId(null);
+                                  removeLocalFolder(album.id);
+                                } else {
+                                  hapticFeedback();
+                                  setConfirmRemoveFolderId(album.id);
+                                }
+                              }}
+                              className={`p-1.5 rounded-full backdrop-blur-md transition ${
+                                isConfirmingRemove
+                                  ? 'bg-red-500 text-white'
+                                  : 'bg-black/55 text-white/75 hover:text-red-400 hover:bg-black/75'
+                              }`}
+                              title={isConfirmingRemove ? 'Tap again to remove folder' : 'Remove folder'}
+                            >
+                              {isConfirmingRemove ? (
+                                <Check className="w-3 h-3" />
+                              ) : (
+                                <Trash2 className="w-3 h-3" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-xs font-bold truncate text-white leading-tight">{album.title}</div>
+                          <div className="text-[10px] opacity-60 truncate mt-0.5">
+                            {album.artist} • {album.year || 'Folder'}
+                          </div>
+                          <div className="text-[9px] opacity-45">
+                            {isConfirmingRemove ? (
+                              <span className="text-red-400 font-semibold">Tap ✓ to remove</span>
+                            ) : (
+                              `${album.songs.length} tracks`
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Quick Single-File Playback (transient session play) */}
+          <div className="p-3.5 rounded-2xl bg-white/[0.03] border border-white/5 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-white/85">Quick Single-Track Play</div>
+              <div className="text-[11px] opacity-50 truncate">
+                Play individual MP3, FLAC, M4A, or WAV files right into queue
+              </div>
+            </div>
             <button
-              onClick={() => fileInputRef.current?.click()}
-              className="px-5 py-2.5 rounded-xl text-white font-bold text-xs flex items-center gap-2 mx-auto shadow-md transition active:scale-95"
-              style={{ backgroundColor: themeColors.accent }}
+              onClick={() => {
+                hapticFeedback();
+                fileInputRef.current?.click();
+              }}
+              className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white font-semibold text-xs flex items-center gap-1.5 shrink-0 transition active:scale-95"
             >
-              <Upload className="w-4 h-4" /> Choose Audio Files from Device
+              <Upload className="w-3.5 h-3.5" />
+              <span>Play Files</span>
             </button>
           </div>
         </section>

@@ -20,6 +20,9 @@ export interface Song {
   addedAt?: number;
   syncedAt?: number;
   totalPlayTimeMs?: number;
+  localFolderId?: string;
+  localRelativePath?: string;
+  trackNumber?: number;
 }
 
 export interface Artist {
@@ -44,6 +47,9 @@ export interface Album {
   bookmarkedAt?: number | null;
   shareUrl?: string;
   timestamp?: number;
+  isLocalFolder?: boolean;
+  localFolderId?: string;
+  localSourceMode?: 'handle' | 'stored';
 }
 
 export interface Playlist {

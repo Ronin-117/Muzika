@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useMusic, useBackHandler } from '../../context/MusicContext';
-import { ArrowLeft, Play, Shuffle, Disc, Heart, CheckCircle2, Bookmark, Check, Loader2, DownloadCloud, ListPlus, ListOrdered, ListVideo, X } from 'lucide-react';
+import { ArrowLeft, Play, Shuffle, Disc, Heart, CheckCircle2, Bookmark, Check, Loader2, DownloadCloud, ListPlus, ListOrdered, ListVideo, X, RefreshCw, Pencil, HardDrive } from 'lucide-react';
 import { OnlineMusicService } from '../../services/onlineMusicService';
 import { riplaySyncStore } from '../../services/riplaySyncStore';
 import { Song } from '../../types/music';
@@ -32,24 +32,42 @@ export const AlbumDetailModal: React.FC = () => {
     updateAlbumTracks,
     addPlaylistToQueue,
     getSongCoverUrl,
+    localFolderAlbums,
+    rescanLocalFolder,
+    renameLocalFolder,
+    isScanningLocalFolders,
   } = useMusic();
 
   const [fetchedSongs, setFetchedSongs] = useState<Song[]>([]);
   const [isLoadingTracks, setIsLoadingTracks] = useState(false);
   const [showQueueOptions, setShowQueueOptions] = useState(false);
+  const [isRenamingFolder, setIsRenamingFolder] = useState(false);
+  const [renameInput, setRenameInput] = useState('');
 
   useBackHandler(!!selectedAlbum && showQueueOptions, () => setShowQueueOptions(false));
 
-  // Resolve freshest album entity (so saved/imported persisted tracks always show immediately)
+  // Resolve freshest album entity (local folders, then saved/imported albums)
   const liveAlbum = selectedAlbum
-    ? savedAlbums.find((a) => a.id === selectedAlbum.id) ||
+    ? localFolderAlbums.find((a) => a.id === selectedAlbum.id) ||
+      savedAlbums.find((a) => a.id === selectedAlbum.id) ||
       importedAlbums.find((a) => a.id === selectedAlbum.id) ||
       selectedAlbum
     : null;
 
   useEffect(() => {
+    setIsRenamingFolder(false);
+    setRenameInput('');
+  }, [selectedAlbum?.id]);
+
+  useEffect(() => {
     if (!selectedAlbum) {
       setFetchedSongs([]);
+      return;
+    }
+
+    if (liveAlbum?.isLocalFolder) {
+      setFetchedSongs(liveAlbum.songs || []);
+      setIsLoadingTracks(false);
       return;
     }
 
@@ -102,9 +120,11 @@ export const AlbumDetailModal: React.FC = () => {
     return () => {
       isMounted = false;
     };
-  }, [selectedAlbum?.id]);
+  }, [selectedAlbum?.id, liveAlbum?.isLocalFolder, liveAlbum?.songs]);
 
   if (!selectedAlbum || !liveAlbum) return null;
+
+  const isLocalFolder = !!liveAlbum.isLocalFolder;
 
   const currentSongs =
     fetchedSongs.length > 0
@@ -165,30 +185,94 @@ export const AlbumDetailModal: React.FC = () => {
           <span className="text-sm font-bold truncate">{liveAlbum.title}</span>
         </div>
 
-        <button
-          onClick={handleToggleSaveWithSongs}
-          className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition flex items-center gap-1.5 shrink-0 ${
-            saved
-              ? 'bg-white/15 text-white hover:bg-white/25 border border-white/20'
-              : 'text-white shadow-md active:scale-95'
-          }`}
-          style={{ backgroundColor: !saved ? themeColors.accent : undefined }}
-        >
-          {saved ? (
-            <>
-              <Check className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Saved</span>
-            </>
-          ) : (
-            <>
-              <Bookmark className="w-3.5 h-3.5" />
-              <span>Save</span>
-            </>
-          )}
-        </button>
+        {isLocalFolder ? (
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={() => {
+                hapticFeedback();
+                setRenameInput(liveAlbum.title);
+                setIsRenamingFolder((prev) => !prev);
+              }}
+              className="px-3 py-1.5 rounded-full text-xs font-bold bg-white/10 hover:bg-white/20 text-white transition flex items-center gap-1.5"
+              title="Rename folder album"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>Rename</span>
+            </button>
+            {liveAlbum.localSourceMode === 'handle' && (
+              <button
+                onClick={() => rescanLocalFolder(liveAlbum.id)}
+                disabled={isScanningLocalFolders}
+                className="px-3 py-1.5 rounded-full text-xs font-bold bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/30 transition flex items-center gap-1.5 disabled:opacity-50"
+                title="Rescan device folder"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isScanningLocalFolders ? 'animate-spin' : ''}`} />
+                <span>Rescan</span>
+              </button>
+            )}
+          </div>
+        ) : (
+          <button
+            onClick={handleToggleSaveWithSongs}
+            className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition flex items-center gap-1.5 shrink-0 ${
+              saved
+                ? 'bg-white/15 text-white hover:bg-white/25 border border-white/20'
+                : 'text-white shadow-md active:scale-95'
+            }`}
+            style={{ backgroundColor: !saved ? themeColors.accent : undefined }}
+          >
+            {saved ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Saved</span>
+              </>
+            ) : (
+              <>
+                <Bookmark className="w-3.5 h-3.5" />
+                <span>Save</span>
+              </>
+            )}
+          </button>
+        )}
       </div>
 
       <div className="px-4 max-w-md mx-auto w-full pt-4 space-y-6">
+        {/* Inline Folder Rename Form */}
+        {isLocalFolder && isRenamingFolder && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!renameInput.trim()) return;
+              await renameLocalFolder(liveAlbum.id, renameInput.trim());
+              setIsRenamingFolder(false);
+            }}
+            className="flex items-center gap-2 p-2.5 rounded-2xl bg-white/5 border border-white/10"
+          >
+            <input
+              type="text"
+              value={renameInput}
+              onChange={(e) => setRenameInput(e.target.value)}
+              placeholder="Folder album name"
+              autoFocus
+              className="flex-1 px-3 py-1.5 rounded-xl bg-black/40 border border-white/10 text-xs text-white focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="px-3 py-1.5 rounded-xl text-xs font-bold text-white shrink-0"
+              style={{ backgroundColor: themeColors.accent }}
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsRenamingFolder(false)}
+              className="p-1.5 rounded-xl text-white/60 hover:text-white hover:bg-white/10"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </form>
+        )}
+
         {/* Album Header Banner */}
         <div className="flex flex-col items-center text-center space-y-3">
           <div className="relative w-44 h-44 rounded-3xl overflow-hidden shadow-2xl border border-white/10 group">
@@ -198,6 +282,12 @@ export const AlbumDetailModal: React.FC = () => {
               className="w-full h-full object-cover"
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/60 to-transparent" />
+            {isLocalFolder && (
+              <span className="absolute bottom-2.5 left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-full bg-black/65 backdrop-blur-md text-[10px] font-bold text-emerald-300 border border-emerald-500/30 flex items-center gap-1 whitespace-nowrap">
+                <HardDrive className="w-3 h-3" />
+                {liveAlbum.localSourceMode === 'handle' ? 'Device Folder' : 'Local Folder'}
+              </span>
+            )}
           </div>
 
           <div className="space-y-1 max-w-xs">
@@ -207,7 +297,7 @@ export const AlbumDetailModal: React.FC = () => {
               <span>{liveAlbum.year || 'Album'}</span>
               <span>•</span>
               <span>{currentSongs.length} tracks</span>
-              {cachedSongsInAlbum.length > 0 && (
+              {!isLocalFolder && cachedSongsInAlbum.length > 0 && (
                 <>
                   <span>•</span>
                   <span className="text-emerald-400 font-semibold">{cachedSongsInAlbum.length} cached</span>
@@ -248,18 +338,20 @@ export const AlbumDetailModal: React.FC = () => {
             <ListPlus className="w-4 h-4 text-emerald-400" />
             <span>+ Queue</span>
           </button>
-          <button
-            onClick={handleToggleSaveWithSongs}
-            className={`py-3 px-3 rounded-2xl font-bold text-xs flex items-center justify-center gap-1.5 transition active:scale-95 border ${
-              saved
-                ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
-                : 'bg-white/10 hover:bg-white/15 text-white border-white/5'
-            }`}
-          >
-            {saved ? <Check className="w-4 h-4 text-emerald-400" /> : <Bookmark className="w-4 h-4" />}
-            <span>{saved ? 'Saved' : 'Save'}</span>
-          </button>
-          {currentSongs.length > 0 && (
+          {!isLocalFolder && (
+            <button
+              onClick={handleToggleSaveWithSongs}
+              className={`py-3 px-3 rounded-2xl font-bold text-xs flex items-center justify-center gap-1.5 transition active:scale-95 border ${
+                saved
+                  ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
+                  : 'bg-white/10 hover:bg-white/15 text-white border-white/5'
+              }`}
+            >
+              {saved ? <Check className="w-4 h-4 text-emerald-400" /> : <Bookmark className="w-4 h-4" />}
+              <span>{saved ? 'Saved' : 'Save'}</span>
+            </button>
+          )}
+          {!isLocalFolder && currentSongs.length > 0 && (
             batchCacheState?.active && batchCacheState.targetId === liveAlbum.id ? (
               <button
                 onClick={cancelBatchCache}
@@ -286,7 +378,7 @@ export const AlbumDetailModal: React.FC = () => {
             )
           )}
 
-          {cachedSongsInAlbum.length > 0 && (
+          {!isLocalFolder && cachedSongsInAlbum.length > 0 && (
             <button
               onClick={() => handlePlayAll(false, true)}
               className="py-3 px-3.5 rounded-2xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 font-bold text-xs flex items-center justify-center gap-1.5 transition active:scale-95 border border-emerald-500/30"
@@ -431,27 +523,29 @@ export const AlbumDetailModal: React.FC = () => {
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-                        {/* Offline Cache Download Button */}
-                        <button
-                          onClick={(e) => handleToggleCache(e, song)}
-                          disabled={isCaching}
-                          className={`p-1.5 rounded-full transition ${
-                            cached
-                              ? 'text-emerald-400 bg-emerald-500/10'
-                              : isCaching
-                              ? 'text-cyan-400 bg-cyan-500/10'
-                              : 'text-white/40 hover:text-white hover:bg-white/10'
-                          }`}
-                          title={isCaching ? 'Downloading...' : cached ? 'Cached Offline (Click to remove)' : 'Save for offline'}
-                        >
-                          {isCaching ? (
-                            <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
-                          ) : cached ? (
-                            <CheckCircle2 className="w-4 h-4" />
-                          ) : (
-                            <DownloadCloud className="w-4 h-4" />
-                          )}
-                        </button>
+                        {/* Offline Cache Download Button (online tracks only) */}
+                        {!isLocalFolder && (
+                          <button
+                            onClick={(e) => handleToggleCache(e, song)}
+                            disabled={isCaching}
+                            className={`p-1.5 rounded-full transition ${
+                              cached
+                                ? 'text-emerald-400 bg-emerald-500/10'
+                                : isCaching
+                                ? 'text-cyan-400 bg-cyan-500/10'
+                                : 'text-white/40 hover:text-white hover:bg-white/10'
+                            }`}
+                            title={isCaching ? 'Downloading...' : cached ? 'Cached Offline (Click to remove)' : 'Save for offline'}
+                          >
+                            {isCaching ? (
+                              <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+                            ) : cached ? (
+                              <CheckCircle2 className="w-4 h-4" />
+                            ) : (
+                              <DownloadCloud className="w-4 h-4" />
+                            )}
+                          </button>
+                        )}
 
                         <button
                           onClick={() => toggleLike(song)}
