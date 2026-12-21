@@ -2752,7 +2752,7 @@ export const MusicProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       isTransitioningRef.current = false;
       audioFocusManager.stop();
       setIsPlaying(false);
-      showToast(`Tap Rescan on "${localData.folderName || 'folder'}" to allow device file access`);
+      showToast(`Folder "${localData.folderName || 'local folder'}" needs unlock — tap Unlock once inside the folder`);
       return;
     }
 

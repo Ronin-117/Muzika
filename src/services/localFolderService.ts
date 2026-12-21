@@ -73,6 +73,9 @@ class LocalFolderService {
   private coverBlobMap: Map<string, Blob> = new Map();
   private songCoverKeyMap: Map<string, string> = new Map();
   private folderCoverKeyMap: Map<string, string> = new Map();
+  private dirHandleMap: Map<string, any> = new Map();
+  private folderSourceModeMap: Map<string, 'handle' | 'stored'> = new Map();
+  private folderNameMap: Map<string, string> = new Map();
 
   private openDB(): Promise<IDBDatabase> {
     if (this.dbPromise) return this.dbPromise;
@@ -202,6 +205,13 @@ class LocalFolderService {
     this.folderCoverKeyMap.set(folder.id, folder.coverKey || folder.id);
     if (folder.coverKey) {
       this.folderCoverKeyMap.set(folder.coverKey, folder.coverKey);
+    }
+    this.folderSourceModeMap.set(folder.id, folder.sourceMode);
+    this.folderNameMap.set(folder.id, folder.name);
+    if (folder.sourceMode === 'handle' && folder.dirHandle) {
+      this.dirHandleMap.set(folder.id, folder.dirHandle);
+    } else {
+      this.dirHandleMap.delete(folder.id);
     }
 
     const hydratedSongs = (folder.songs || []).map((s) => {
@@ -786,6 +796,9 @@ class LocalFolderService {
     this.coverUrlMap.delete(folderId);
     this.coverBlobMap.delete(folderId);
     this.folderCoverKeyMap.delete(folderId);
+    this.dirHandleMap.delete(folderId);
+    this.folderSourceModeMap.delete(folderId);
+    this.folderNameMap.delete(folderId);
 
     for (const [sId, cKey] of Array.from(this.songCoverKeyMap.entries())) {
       if (cKey === folderId) {
@@ -834,23 +847,182 @@ class LocalFolderService {
     return cur.getFileHandle(parts[parts.length - 1]);
   }
 
+  private async getStoredFolderRecord(folderId: string): Promise<StoredLocalFolder | undefined> {
+    const db = await this.openDB();
+    return new Promise<StoredLocalFolder | undefined>((resolve) => {
+      const tx = db.transaction(STORE_FOLDERS, 'readonly');
+      const req = tx.objectStore(STORE_FOLDERS).get(folderId);
+      req.onsuccess = () => resolve(req.result as StoredLocalFolder | undefined);
+      req.onerror = () => resolve(undefined);
+    });
+  }
+
+  async getFolderPermissionState(
+    folderId: string
+  ): Promise<'granted' | 'prompt' | 'denied' | 'stored' | 'missing'> {
+    if (!folderId) return 'missing';
+    const cachedMode = this.folderSourceModeMap.get(folderId);
+    if (cachedMode === 'stored') return 'stored';
+
+    let dirHandle = this.dirHandleMap.get(folderId);
+    if (!dirHandle) {
+      try {
+        const folder = await this.getStoredFolderRecord(folderId);
+        if (!folder) return 'missing';
+        this.folderSourceModeMap.set(folder.id, folder.sourceMode);
+        this.folderNameMap.set(folder.id, folder.name);
+        if (folder.sourceMode === 'stored') return 'stored';
+        if (!folder.dirHandle) return 'missing';
+        dirHandle = folder.dirHandle;
+        this.dirHandleMap.set(folder.id, dirHandle);
+      } catch {
+        return 'missing';
+      }
+    }
+
+    if (typeof dirHandle.queryPermission !== 'function') return 'granted';
+    try {
+      const state = await dirHandle.queryPermission({ mode: 'read' });
+      if (state === 'granted' || state === 'denied') return state;
+      return 'prompt';
+    } catch {
+      return 'prompt';
+    }
+  }
+
+  /**
+   * Must be called directly from a user tap/gesture.
+   * Requests read permission ONCE on the parent folder handle so every song
+   * inside the folder is unlocked for the session (never prompts per song).
+   */
+  async requestFolderPermission(folderId: string): Promise<boolean> {
+    if (!folderId) return false;
+    if (this.folderSourceModeMap.get(folderId) === 'stored') return true;
+
+    let dirHandle = this.dirHandleMap.get(folderId);
+    if (dirHandle) {
+      try {
+        if (typeof dirHandle.queryPermission === 'function') {
+          const cur = await dirHandle.queryPermission({ mode: 'read' });
+          if (cur === 'granted') return true;
+        } else {
+          return true;
+        }
+        if (typeof dirHandle.requestPermission === 'function') {
+          const next = await dirHandle.requestPermission({ mode: 'read' });
+          return next === 'granted';
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    // Fallback if handle wasn't preloaded yet
+    try {
+      const folder = await this.getStoredFolderRecord(folderId);
+      if (!folder) return false;
+      if (folder.sourceMode === 'stored') {
+        this.folderSourceModeMap.set(folder.id, 'stored');
+        return true;
+      }
+      if (!folder.dirHandle) return false;
+      dirHandle = folder.dirHandle;
+      this.dirHandleMap.set(folder.id, dirHandle);
+      this.folderSourceModeMap.set(folder.id, 'handle');
+      this.folderNameMap.set(folder.id, folder.name);
+
+      if (typeof dirHandle.queryPermission === 'function') {
+        const cur = await dirHandle.queryPermission({ mode: 'read' });
+        if (cur === 'granted') return true;
+      }
+      if (typeof dirHandle.requestPermission === 'function') {
+        const next = await dirHandle.requestPermission({ mode: 'read' });
+        return next === 'granted';
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async resolveLocalSongAudioUrl(
     song: Song
-  ): Promise<{ audioUrl?: string; coverUrl?: string; needsPermission?: boolean; folderName?: string }> {
+  ): Promise<{
+    audioUrl?: string;
+    coverUrl?: string;
+    needsPermission?: boolean;
+    folderId?: string;
+    folderName?: string;
+  }> {
     if (!song?.id) return {};
 
     try {
+      const folderId = song.localFolderId || song.albumId;
+      const coverUrl = this.getCoverUrlSync(song.id, folderId);
+
+      // 1. Fast path: if folder is a linked handle AND already preloaded in memory,
+      // check/use ONLY the parent dirHandle (never touch child file handle permissions).
+      if (folderId && this.folderSourceModeMap.get(folderId) === 'handle') {
+        const dirHandle = this.dirHandleMap.get(folderId);
+        const folderName = this.folderNameMap.get(folderId) || song.album || 'Local Folder';
+        if (dirHandle) {
+          let perm = 'granted';
+          if (typeof dirHandle.queryPermission === 'function') {
+            try {
+              perm = await dirHandle.queryPermission({ mode: 'read' });
+            } catch {
+              perm = 'prompt';
+            }
+          }
+          if (perm !== 'granted') {
+            try {
+              if (typeof dirHandle.requestPermission === 'function') {
+                perm = await dirHandle.requestPermission({ mode: 'read' });
+              }
+            } catch {
+              return { needsPermission: true, folderId, folderName };
+            }
+          }
+          if (perm !== 'granted') {
+            return { needsPermission: true, folderId, folderName };
+          }
+
+          let relPath = song.localRelativePath;
+          if (!relPath) {
+            const db = await this.openDB();
+            const handleRec = await new Promise<StoredFileHandleRecord | undefined>((resolve) => {
+              const tx = db.transaction(STORE_FILE_HANDLES, 'readonly');
+              const req = tx.objectStore(STORE_FILE_HANDLES).get(song.id);
+              req.onsuccess = () => resolve(req.result as StoredFileHandleRecord | undefined);
+              req.onerror = () => resolve(undefined);
+            });
+            relPath = handleRec?.relativePath;
+          }
+
+          if (relPath) {
+            const fh = await this.getHandleByRelativePath(dirHandle, relPath);
+            if (fh) {
+              const file = await fh.getFile();
+              return {
+                audioUrl: URL.createObjectURL(file),
+                coverUrl: coverUrl || undefined,
+              };
+            }
+          }
+          return {};
+        }
+      }
+
       const db = await this.openDB();
 
-      // 1. Check persisted File/Blob storage (webkitdirectory / file fallback imports)
+      // 2. Check persisted File/Blob storage (webkitdirectory / file fallback imports — zero permissions ever!)
       const blobRec = await new Promise<StoredFileBlobRecord | undefined>((resolve) => {
         const tx = db.transaction(STORE_FILE_BLOBS, 'readonly');
         const req = tx.objectStore(STORE_FILE_BLOBS).get(song.id);
         req.onsuccess = () => resolve(req.result as StoredFileBlobRecord | undefined);
         req.onerror = () => resolve(undefined);
       });
-
-      const coverUrl = this.getCoverUrlSync(song.id, song.localFolderId || song.albumId);
 
       if (blobRec?.blob && blobRec.blob.size > 0) {
         return {
@@ -859,66 +1031,62 @@ class LocalFolderService {
         };
       }
 
-      // 2. Check FileSystemFileHandle storage (direct zero-copy device/SD folder link)
-      const handleRec = await new Promise<StoredFileHandleRecord | undefined>((resolve) => {
-        const tx = db.transaction(STORE_FILE_HANDLES, 'readonly');
-        const req = tx.objectStore(STORE_FILE_HANDLES).get(song.id);
-        req.onsuccess = () => resolve(req.result as StoredFileHandleRecord | undefined);
-        req.onerror = () => resolve(undefined);
-      });
-
-      if (handleRec?.fileHandle) {
-        let fh = handleRec.fileHandle;
-        let perm = 'granted';
-        if (typeof fh.queryPermission === 'function') {
-          perm = await fh.queryPermission({ mode: 'read' });
+      // 3. Cold-start fallback for linked folder: load parent dirHandle from IDB (still folder-level only!)
+      let resolvedFolderId = folderId;
+      let relPath = song.localRelativePath;
+      if (!resolvedFolderId || !relPath) {
+        const handleRec = await new Promise<StoredFileHandleRecord | undefined>((resolve) => {
+          const tx = db.transaction(STORE_FILE_HANDLES, 'readonly');
+          const req = tx.objectStore(STORE_FILE_HANDLES).get(song.id);
+          req.onsuccess = () => resolve(req.result as StoredFileHandleRecord | undefined);
+          req.onerror = () => resolve(undefined);
+        });
+        if (handleRec) {
+          resolvedFolderId = resolvedFolderId || handleRec.folderId;
+          relPath = relPath || handleRec.relativePath;
         }
+      }
 
-        if (perm !== 'granted') {
-          // Try requesting on parent folder handle first (grants whole folder at once!)
-          const folder = await new Promise<StoredLocalFolder | undefined>((resolve) => {
-            const tx = db.transaction(STORE_FOLDERS, 'readonly');
-            const req = tx.objectStore(STORE_FOLDERS).get(handleRec.folderId);
-            req.onsuccess = () => resolve(req.result as StoredLocalFolder | undefined);
-            req.onerror = () => resolve(undefined);
-          });
+      if (resolvedFolderId) {
+        const folder = await this.getStoredFolderRecord(resolvedFolderId);
+        if (folder?.sourceMode === 'handle' && folder.dirHandle) {
+          const dirHandle = folder.dirHandle;
+          this.dirHandleMap.set(folder.id, dirHandle);
+          this.folderSourceModeMap.set(folder.id, 'handle');
+          this.folderNameMap.set(folder.id, folder.name);
 
-          if (folder?.dirHandle) {
+          let perm = 'granted';
+          if (typeof dirHandle.queryPermission === 'function') {
             try {
-              let dirPerm = await folder.dirHandle.queryPermission({ mode: 'read' });
-              if (dirPerm !== 'granted') {
-                dirPerm = await folder.dirHandle.requestPermission({ mode: 'read' });
-              }
-              if (dirPerm === 'granted') {
-                perm = 'granted';
-                // Re-resolve if child handle needs refresh
-                if ((await fh.queryPermission({ mode: 'read' })) !== 'granted' && handleRec.relativePath) {
-                  fh = (await this.getHandleByRelativePath(folder.dirHandle, handleRec.relativePath)) || fh;
-                }
-              }
+              perm = await dirHandle.queryPermission({ mode: 'read' });
             } catch {
-              return { needsPermission: true, folderName: folder?.name };
+              perm = 'prompt';
             }
           }
-
-          if (perm !== 'granted' && typeof fh.requestPermission === 'function') {
-            try {
-              perm = await fh.requestPermission({ mode: 'read' });
-            } catch {
-              return { needsPermission: true, folderName: folder?.name };
-            }
-          }
-
           if (perm !== 'granted') {
-            return { needsPermission: true, folderName: folder?.name };
+            try {
+              if (typeof dirHandle.requestPermission === 'function') {
+                perm = await dirHandle.requestPermission({ mode: 'read' });
+              }
+            } catch {
+              return { needsPermission: true, folderId: folder.id, folderName: folder.name };
+            }
+          }
+          if (perm !== 'granted') {
+            return { needsPermission: true, folderId: folder.id, folderName: folder.name };
+          }
+
+          if (relPath) {
+            const fh = await this.getHandleByRelativePath(dirHandle, relPath);
+            if (fh) {
+              const file = await fh.getFile();
+              return {
+                audioUrl: URL.createObjectURL(file),
+                coverUrl: coverUrl || undefined,
+              };
+            }
           }
         }
-
-        const file = await fh.getFile();
-        return {
-          audioUrl: URL.createObjectURL(file),
-          coverUrl: coverUrl || undefined,
-        };
       }
     } catch {
       // Fall through cleanly

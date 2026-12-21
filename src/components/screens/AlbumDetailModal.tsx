@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useMusic, useBackHandler } from '../../context/MusicContext';
-import { ArrowLeft, Play, Shuffle, Disc, Heart, CheckCircle2, Bookmark, Check, Loader2, DownloadCloud, ListPlus, ListOrdered, ListVideo, X, RefreshCw, Pencil, HardDrive } from 'lucide-react';
+import { ArrowLeft, Play, Shuffle, Disc, Heart, CheckCircle2, Bookmark, Check, Loader2, DownloadCloud, ListPlus, ListOrdered, ListVideo, X, RefreshCw, Pencil, HardDrive, Lock } from 'lucide-react';
 import { OnlineMusicService } from '../../services/onlineMusicService';
 import { riplaySyncStore } from '../../services/riplaySyncStore';
+import { localFolderService } from '../../services/localFolderService';
 import { Song } from '../../types/music';
 import { SwipeableSongRow } from '../common/SwipeableSongRow';
 import { PlayingBars, isSameSong } from '../common/PlayingBars';
@@ -36,6 +37,7 @@ export const AlbumDetailModal: React.FC = () => {
     rescanLocalFolder,
     renameLocalFolder,
     isScanningLocalFolders,
+    showToast,
   } = useMusic();
 
   const [fetchedSongs, setFetchedSongs] = useState<Song[]>([]);
@@ -43,6 +45,8 @@ export const AlbumDetailModal: React.FC = () => {
   const [showQueueOptions, setShowQueueOptions] = useState(false);
   const [isRenamingFolder, setIsRenamingFolder] = useState(false);
   const [renameInput, setRenameInput] = useState('');
+  const [folderPermission, setFolderPermission] = useState<'granted' | 'prompt' | 'denied' | 'stored' | 'missing' | null>(null);
+  const [isUnlockingFolder, setIsUnlockingFolder] = useState(false);
 
   useBackHandler(!!selectedAlbum && showQueueOptions, () => setShowQueueOptions(false));
 
@@ -68,7 +72,18 @@ export const AlbumDetailModal: React.FC = () => {
     if (liveAlbum?.isLocalFolder) {
       setFetchedSongs(liveAlbum.songs || []);
       setIsLoadingTracks(false);
-      return;
+      let active = true;
+      localFolderService
+        .getFolderPermissionState(liveAlbum.id)
+        .then((state) => {
+          if (active) setFolderPermission(state);
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    } else {
+      setFolderPermission(null);
     }
 
     const existing = liveAlbum?.songs || selectedAlbum.songs;
@@ -142,10 +157,37 @@ export const AlbumDetailModal: React.FC = () => {
     setSelectedAlbum(null);
   };
 
-  const handlePlayAll = (shuffle = false, cachedOnly = false) => {
+  const handleUnlockFolder = async (): Promise<boolean> => {
+    if (!isLocalFolder || liveAlbum.localSourceMode !== 'handle') return true;
+    hapticFeedback();
+    setIsUnlockingFolder(true);
+    try {
+      const ok = await localFolderService.requestFolderPermission(liveAlbum.id);
+      setFolderPermission(ok ? 'granted' : 'prompt');
+      if (ok) {
+        showToast(`Unlocked "${liveAlbum.title}" for this session`);
+      } else {
+        showToast('Folder access was not granted');
+      }
+      return ok;
+    } finally {
+      setIsUnlockingFolder(false);
+    }
+  };
+
+  const handlePlayAll = async (shuffle = false, cachedOnly = false) => {
     hapticFeedback();
     const listToPlay = cachedOnly ? cachedSongsInAlbum : currentSongs;
     if (listToPlay.length === 0) return;
+    if (
+      isLocalFolder &&
+      liveAlbum.localSourceMode === 'handle' &&
+      folderPermission !== 'granted' &&
+      folderPermission !== 'stored'
+    ) {
+      const ok = await handleUnlockFolder();
+      if (!ok) return;
+    }
     const list = shuffle ? [...listToPlay].sort(() => Math.random() - 0.5) : listToPlay;
     playSong(list[0], list);
   };
@@ -313,6 +355,33 @@ export const AlbumDetailModal: React.FC = () => {
           </div>
         </div>
 
+        {/* One-tap Folder Permission Banner (shown only if Chrome reset handle permission after restart) */}
+        {isLocalFolder &&
+          liveAlbum.localSourceMode === 'handle' &&
+          (folderPermission === 'prompt' || folderPermission === 'denied') && (
+            <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-amber-200 leading-tight">
+                    Folder locked after app restart
+                  </div>
+                  <div className="text-[10px] text-amber-100/70 mt-0.5 leading-snug">
+                    Browser security resets linked folder access when closed. Tap once to unlock all songs in this folder.
+                  </div>
+                </div>
+              </div>
+              <button
+                onClick={handleUnlockFolder}
+                disabled={isUnlockingFolder}
+                className="px-3 py-2 rounded-xl bg-amber-500/25 hover:bg-amber-500/35 text-amber-50 font-bold text-xs shrink-0 transition active:scale-95 disabled:opacity-50 flex items-center gap-1.5"
+              >
+                {isUnlockingFolder ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Lock className="w-3.5 h-3.5" />}
+                <span>Unlock</span>
+              </button>
+            </div>
+          )}
+
         {/* Action Controls */}
         <div className="flex flex-wrap items-center gap-2.5 justify-center">
           <button
@@ -472,8 +541,17 @@ export const AlbumDetailModal: React.FC = () => {
                 return (
                   <SwipeableSongRow key={song.id} song={song}>
                     <div
-                      onClick={() => {
+                      onClick={async () => {
                         hapticFeedback();
+                        if (
+                          isLocalFolder &&
+                          liveAlbum.localSourceMode === 'handle' &&
+                          folderPermission !== 'granted' &&
+                          folderPermission !== 'stored'
+                        ) {
+                          const ok = await handleUnlockFolder();
+                          if (!ok) return;
+                        }
                         playSong(song, currentSongs);
                       }}
                       className={`flex items-center justify-between p-2.5 rounded-2xl transition border cursor-pointer group active:scale-[0.99] ${
