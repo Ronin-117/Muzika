@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useMusic, usePlaybackTime } from '../../context/MusicContext';
 import {
   ChevronDown,
@@ -25,24 +25,10 @@ import {
   CheckCircle2,
   Plus,
   Loader2,
-  Sparkles,
-  Orbit,
-  Waves,
-  RefreshCw,
 } from 'lucide-react';
 import { LyricsView } from './LyricsView';
 import { QueueView } from './QueueView';
 import { VisualizerCanvas } from './VisualizerCanvas';
-import {
-  VisualizerMode,
-  clearVisualizerBooting,
-  getNextVisualizerMode,
-  getVisualizerOption,
-  loadVisualizerMode,
-  markVisualizerBooting,
-  saveVisualizerMode,
-} from './visualizers';
-import { VisualizerErrorBoundary } from './visualizers/visualizerUtils';
 
 export const FullScreenPlayer: React.FC = () => {
   const {
@@ -78,62 +64,20 @@ export const FullScreenPlayer: React.FC = () => {
   const { currentTime, duration } = usePlaybackTime();
 
   const [activeTab, setActiveTab] = useState<'cover' | 'lyrics' | 'queue'>('cover');
-  const [visualizerMode, setVisualizerMode] = useState<VisualizerMode>(() =>
-    loadVisualizerMode()
-  );
-
-  const handleVisualizerHealthy = useCallback(() => {
-    clearVisualizerBooting();
-  }, []);
-
-  const handleVisualizerCrash = useCallback(() => {
-    clearVisualizerBooting();
-    setVisualizerMode('vinyl');
-    saveVisualizerMode('vinyl');
-  }, []);
 
   useEffect(() => {
-    if (!isPlayerOpen || activeTab !== 'cover' || visualizerMode === 'vinyl') {
-      clearVisualizerBooting();
-      return;
+    try {
+      localStorage.removeItem('muzika_player_visualizer_v1');
+      localStorage.removeItem('muzika_player_visualizer_v2');
+      localStorage.removeItem('muzika_player_visualizer_guard_v1');
+    } catch {
+      // Ignore storage errors
     }
-    markVisualizerBooting(visualizerMode);
-    const onUnload = () => clearVisualizerBooting();
-    window.addEventListener('pagehide', onUnload);
-    window.addEventListener('beforeunload', onUnload);
-    return () => {
-      window.removeEventListener('pagehide', onUnload);
-      window.removeEventListener('beforeunload', onUnload);
-      clearVisualizerBooting();
-    };
-  }, [isPlayerOpen, activeTab, visualizerMode]);
+  }, []);
 
   if (!isPlayerOpen || !currentSong) return null;
 
-  const activeVisualizer = getVisualizerOption(visualizerMode);
-  const ActiveVisualizerComponent = activeVisualizer.component;
   const coverUrl = getSongCoverUrl(currentSong);
-
-  const cycleVisualizer = () => {
-    hapticFeedback();
-    const next = getNextVisualizerMode(visualizerMode);
-    markVisualizerBooting(next);
-    setVisualizerMode(next);
-    saveVisualizerMode(next);
-  };
-
-  const renderVisualizerIcon = (mode: VisualizerMode) => {
-    switch (mode) {
-      case 'holo-core':
-        return <Orbit className="w-3.5 h-3.5" />;
-      case 'fluid-aura':
-        return <Waves className="w-3.5 h-3.5" />;
-      case 'kinetic-silk':
-        return <Sparkles className="w-3.5 h-3.5" />;
-      default:
-        return <Disc3 className="w-3.5 h-3.5" />;
-    }
-  };
 
   const liked = isLiked(currentSong.id);
 
@@ -202,81 +146,34 @@ export const FullScreenPlayer: React.FC = () => {
         }`}
       >
         {activeTab === 'cover' && (
-          <div
-            className={`flex flex-col items-center justify-center w-full h-full min-h-0 my-auto ${
-              visualizerMode === 'vinyl' ? 'max-w-sm' : 'max-w-md gap-2'
-            }`}
-          >
-            {visualizerMode === 'vinyl' || !ActiveVisualizerComponent ? (
-              <>
-                {/* Spinning Vinyl Record with Album Center */}
-                <div className="relative w-64 h-64 sm:w-72 sm:h-72 rounded-full p-2.5 bg-gradient-to-tr from-neutral-900 via-neutral-800 to-black shadow-2xl flex items-center justify-center border-4 border-neutral-900/80">
-                  {/* Vinyl Grooves */}
-                  <div
-                    className={`w-full h-full rounded-full border-2 border-white/5 flex items-center justify-center ${
-                      isPlaying ? 'animate-[spin_16s_linear_infinite]' : ''
-                    }`}
-                    style={{
-                      boxShadow: 'inset 0 0 20px rgba(0,0,0,0.8), 0 0 30px rgba(0,0,0,0.5)',
-                    }}
-                  >
-                    {/* Center Label / Cover Art */}
-                    <div className="relative w-36 h-36 sm:w-40 sm:h-40 rounded-full overflow-hidden shadow-inner border-2 border-white/20">
-                      <img
-                        src={coverUrl}
-                        alt={currentSong.title}
-                        className="w-full h-full object-cover"
-                      />
-                      {/* Center Spindle Hole */}
-                      <div className="absolute inset-0 m-auto w-6 h-6 rounded-full bg-neutral-950 border-2 border-white/30 shadow-md" />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Live Audio Visualizer Canvas */}
-                <div className="w-full max-w-xs mt-4">
-                  <VisualizerCanvas styleType="bars" />
-                </div>
-              </>
-            ) : (
-              <div className="w-full flex-1 min-h-[220px] max-h-[380px] flex items-center justify-center">
-                <VisualizerErrorBoundary
-                  key={visualizerMode}
-                  onError={handleVisualizerCrash}
-                >
-                  <ActiveVisualizerComponent
-                    isPlaying={isPlaying}
-                    accentHex={themeColors.accent}
-                    backgroundHex={themeColors.background0}
-                    coverUrl={coverUrl}
-                    title={currentSong.title}
-                    artist={currentSong.artist}
-                    onHealthy={handleVisualizerHealthy}
-                    onError={handleVisualizerCrash}
-                  />
-                </VisualizerErrorBoundary>
-              </div>
-            )}
-
-            {/* Visualizer Mode Cycle Bar (Cleanly below stage, never over WebGL canvas) */}
-            <div className="w-full flex items-center justify-center gap-3 mt-1.5 px-1">
-              <button
-                type="button"
-                onClick={cycleVisualizer}
-                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-white/8 hover:bg-white/14 text-white/85 border border-white/10 transition active:scale-95"
-                title="Switch visualizer style"
+          <div className="flex flex-col items-center justify-center w-full max-w-sm h-full my-auto">
+            {/* Spinning Vinyl Record with Album Center */}
+            <div className="relative w-64 h-64 sm:w-72 sm:h-72 rounded-full p-2.5 bg-gradient-to-tr from-neutral-900 via-neutral-800 to-black shadow-2xl flex items-center justify-center border-4 border-neutral-900/80">
+              {/* Vinyl Grooves */}
+              <div
+                className={`w-full h-full rounded-full border-2 border-white/5 flex items-center justify-center ${
+                  isPlaying ? 'animate-[spin_16s_linear_infinite]' : ''
+                }`}
+                style={{
+                  boxShadow: 'inset 0 0 20px rgba(0,0,0,0.8), 0 0 30px rgba(0,0,0,0.5)',
+                }}
               >
-                <span style={{ color: themeColors.accent }}>
-                  {renderVisualizerIcon(visualizerMode)}
-                </span>
-                <span>{activeVisualizer.label}</span>
-                <RefreshCw className="w-3 h-3 opacity-55 ml-0.5" />
-              </button>
-              {activeVisualizer.hint && (
-                <span className="text-[10px] uppercase tracking-[0.12em] text-white/40 truncate">
-                  {activeVisualizer.hint}
-                </span>
-              )}
+                {/* Center Label / Cover Art */}
+                <div className="relative w-36 h-36 sm:w-40 sm:h-40 rounded-full overflow-hidden shadow-inner border-2 border-white/20">
+                  <img
+                    src={coverUrl}
+                    alt={currentSong.title}
+                    className="w-full h-full object-cover"
+                  />
+                  {/* Center Spindle Hole */}
+                  <div className="absolute inset-0 m-auto w-6 h-6 rounded-full bg-neutral-950 border-2 border-white/30 shadow-md" />
+                </div>
+              </div>
+            </div>
+
+            {/* Live Audio Visualizer Canvas */}
+            <div className="w-full max-w-xs mt-4">
+              <VisualizerCanvas styleType="bars" />
             </div>
           </div>
         )}

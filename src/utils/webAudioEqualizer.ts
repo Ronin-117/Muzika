@@ -12,8 +12,6 @@ class WebAudioEqualizerEngine {
   private band14000: BiquadFilterNode | null = null;
   private surroundGain: GainNode | null = null;
   private compressor: DynamicsCompressorNode | null = null;
-  private analyser: AnalyserNode | null = null;
-  private freqData: Uint8Array<ArrayBuffer> | null = null;
   private isInitialized = false;
   private lastSettings: EqualizerSettings | null = null;
 
@@ -88,16 +86,6 @@ class WebAudioEqualizerEngine {
       this.compressor.attack.value = 0.003;
       this.compressor.release.value = 0.25;
 
-      try {
-        this.analyser = this.audioCtx.createAnalyser();
-        this.analyser.fftSize = 256;
-        this.analyser.smoothingTimeConstant = 0.82;
-        this.freqData = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
-      } catch {
-        this.analyser = null;
-        this.freqData = null;
-      }
-
       // Connect DSP chain
       this.sourceNode
         .connect(this.preampGain)
@@ -107,13 +95,8 @@ class WebAudioEqualizerEngine {
         .connect(this.band910)
         .connect(this.band3600)
         .connect(this.band14000)
-        .connect(this.compressor);
-
-      if (this.analyser) {
-        this.compressor.connect(this.analyser).connect(this.audioCtx.destination);
-      } else {
-        this.compressor.connect(this.audioCtx.destination);
-      }
+        .connect(this.compressor)
+        .connect(this.audioCtx.destination);
 
       this.isInitialized = true;
       if (this.lastSettings) {
@@ -202,68 +185,6 @@ class WebAudioEqualizerEngine {
     if (this.band910) setParam(this.band910.gain, settings.bands.band910 || 0);
     if (this.band3600) setParam(this.band3600.gain, settings.bands.band3600 || 0);
     if (this.band14000) setParam(this.band14000.gain, settings.bands.band14000 || 0);
-  }
-
-  public getAudioLevels(
-    isPlaying: boolean,
-    elapsedSec = 0
-  ): { bass: number; mid: number; high: number; isLive: boolean } {
-    if (!isPlaying) {
-      return { bass: 0.035, mid: 0.03, high: 0.025, isLive: false };
-    }
-
-    if (
-      this.analyser &&
-      this.freqData &&
-      this.audioCtx &&
-      this.audioCtx.state === 'running'
-    ) {
-      try {
-        this.analyser.getByteFrequencyData(this.freqData);
-        const data = this.freqData;
-
-        let bassSum = 0;
-        for (let i = 0; i < 6; i++) bassSum += data[i];
-        const bass = bassSum / (6 * 255);
-
-        let midSum = 0;
-        for (let i = 6; i < 30; i++) midSum += data[i];
-        const mid = midSum / (24 * 255);
-
-        let highSum = 0;
-        for (let i = 30; i < 80; i++) highSum += data[i];
-        const high = highSum / (50 * 255);
-
-        if (bass + mid + high > 0.015) {
-          return {
-            bass: Math.min(1, bass * 1.15),
-            mid: Math.min(1, mid * 1.25),
-            high: Math.min(1, high * 1.45),
-            isLive: true,
-          };
-        }
-      } catch {
-        // Fall through to organic rhythmic envelope
-      }
-    }
-
-    // Organic rhythmic fallback when playback runs via YouTube iframe or CORS-blocked stream
-    const t = elapsedSec;
-    const beat = Math.pow(Math.max(0, Math.sin(t * Math.PI * 1.92)), 4.0);
-    const barEnv = 0.5 + 0.5 * Math.sin(t * 0.65);
-    const bass = 0.16 + beat * 0.56 + 0.08 * Math.sin(t * 3.1);
-    const mid = 0.2 + 0.24 * (0.5 + 0.5 * Math.sin(t * 2.65 + 1.1)) + beat * 0.18;
-    const high =
-      0.12 +
-      0.24 * (0.5 + 0.5 * Math.sin(t * 5.8 + 2.2)) * barEnv +
-      0.14 * Math.pow(Math.max(0, Math.cos(t * Math.PI * 1.92 + 0.8)), 6.0);
-
-    return {
-      bass: Math.min(1, Math.max(0, bass)),
-      mid: Math.min(1, Math.max(0, mid)),
-      high: Math.min(1, Math.max(0, high)),
-      isLive: false,
-    };
   }
 }
 
