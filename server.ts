@@ -34,10 +34,100 @@ console.warn = (...args: any[]) => {
   origWarn(...args);
 };
 
-// In-memory cache for search queries and stream metadata
-const searchCache = new Map<string, { data: any[]; timestamp: number }>();
+// Bounded LRU + TTL cache to protect container memory on single-instance PaaS deployments
+class BoundedTTLCache<V> {
+  private map = new Map<string, { value: V; timestamp: number; ttl: number; meta?: any }>();
+  constructor(private maxEntries: number, private defaultTtlMs: number) {}
+
+  get(key: string): { value: V; timestamp: number; fresh: boolean; meta?: any } | null {
+    const entry = this.map.get(key);
+    if (!entry) return null;
+    // Promote to most-recently-used
+    this.map.delete(key);
+    this.map.set(key, entry);
+    const age = Date.now() - entry.timestamp;
+    return {
+      value: entry.value,
+      timestamp: entry.timestamp,
+      fresh: age < entry.ttl,
+      meta: entry.meta,
+    };
+  }
+
+  getFresh(key: string): V | null {
+    const hit = this.get(key);
+    return hit && hit.fresh ? hit.value : null;
+  }
+
+  getStale(key: string, maxStaleMs: number): V | null {
+    const hit = this.get(key);
+    if (!hit) return null;
+    return Date.now() - hit.timestamp < maxStaleMs ? hit.value : null;
+  }
+
+  set(key: string, value: V, customTtlMs?: number, meta?: any): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    } else if (this.map.size >= this.maxEntries) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey !== undefined) this.map.delete(oldestKey);
+    }
+    this.map.set(key, {
+      value,
+      timestamp: Date.now(),
+      ttl: customTtlMs ?? this.defaultTtlMs,
+      meta,
+    });
+  }
+
+  entries(): IterableIterator<[string, { value: V; timestamp: number; ttl: number; meta?: any }]> {
+    return this.map.entries();
+  }
+}
+
+function normalizeSearchQuery(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s.,!?;:'"]+|[\s.,!?;:'"]+$/g, '')
+    .trim();
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (val) => {
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+// Bounded caches (safe for low-RAM Docker containers)
+const SEARCH_CACHE_TTL = 60 * 60 * 1000; // 60 minutes for non-empty search results
+const SEARCH_EMPTY_TTL = 2 * 60 * 1000; // 2 minutes for legitimate empty results
+const SEARCH_STALE_FALLBACK_TTL = 24 * 60 * 60 * 1000; // 24h stale-if-error safety net
+const DETAIL_CACHE_TTL = 6 * 60 * 60 * 1000; // 6 hours for album/artist tracklists
+
+const searchCache = new BoundedTTLCache<any[]>(400, SEARCH_CACHE_TTL);
+const albumCache = new BoundedTTLCache<any>(150, DETAIL_CACHE_TTL);
+const artistCache = new BoundedTTLCache<any>(150, DETAIL_CACHE_TTL);
 const streamCache = new Map<string, { url: string; mimeType: string; timestamp: number }>();
-const CACHE_TTL = 30 * 60 * 1000; // 30 minutes
+const CACHE_TTL = 30 * 60 * 1000; // 30 minutes (for stream metadata)
+
+// Single-flight request coalescing maps (prevents duplicate concurrent upstream hits)
+const inFlightSearches = new Map<string, Promise<{ results: any[]; hadError: boolean }>>();
+const inFlightAlbums = new Map<string, Promise<any>>();
+const inFlightArtists = new Map<string, Promise<any>>();
 
 let innertubeInstance: Innertube | null = null;
 let innertubePromise: Promise<Innertube> | null = null;
@@ -45,13 +135,23 @@ let innertubePromise: Promise<Innertube> | null = null;
 async function getInnertube(): Promise<Innertube> {
   if (innertubeInstance) return innertubeInstance;
   if (!innertubePromise) {
-    innertubePromise = Innertube.create({
-      cache: new UniversalCache(false),
-      generate_session_locally: true,
-    }).then((yt) => {
-      innertubeInstance = yt;
-      return yt;
-    });
+    innertubePromise = withTimeout(
+      Innertube.create({
+        cache: new UniversalCache(false),
+        generate_session_locally: true,
+      }),
+      8000,
+      'Innertube init'
+    )
+      .then((yt) => {
+        innertubeInstance = yt;
+        return yt;
+      })
+      .catch((err) => {
+        // Always reset on error/timeout so future requests can retry cleanly
+        innertubePromise = null;
+        throw err;
+      });
   }
   return innertubePromise;
 }
@@ -70,161 +170,159 @@ app.get('/api/health', (_req: Request, res: Response) => {
 });
 
 // 2. YouTube Music Search Endpoint (Supports songs, verified artists, and official albums)
+// Includes bounded LRU cache, superset reuse, single-flight coalescing, and strict upstream timeouts
 app.get('/api/search', async (req: Request, res: Response) => {
   const query = String(req.query.q || '').trim();
+  const normalizedQuery = normalizeSearchQuery(query);
   const searchType = String(req.query.type || 'song').toLowerCase().trim();
   const limit = Math.min(50, Math.max(1, parseInt(String(req.query.limit || '25'), 10)));
 
-  if (!query) {
+  if (!normalizedQuery) {
     return res.json([]);
   }
 
-  const cacheKey = `${searchType}_${query.toLowerCase()}_${limit}`;
-  const cached = searchCache.get(cacheKey);
-  if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
-    return res.json(cached.data);
+  const canonicalBaseKey = `${searchType}_${normalizedQuery}`;
+  const exactKey = `${canonicalBaseKey}_${limit}`;
+
+  // 1. Check exact cache hit or superset cache hit (e.g. cached limit=30 satisfies limit=12)
+  const exactHit = searchCache.getFresh(exactKey);
+  if (exactHit) {
+    res.set('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
+    res.set('X-Search-Cache', 'HIT');
+    return res.json(exactHit);
   }
 
-  try {
-    const yt = await getInnertube();
-    const results: any[] = [];
-    const seen = new Set<string>();
+  const supersetPrefix = `${canonicalBaseKey}_`;
+  for (const [k, entry] of searchCache.entries()) {
+    if (!k.startsWith(supersetPrefix)) continue;
+    const age = Date.now() - entry.timestamp;
+    if (age >= entry.ttl) continue;
+    const cachedLimit = Number(entry.meta?.limit || 0);
+    if (cachedLimit >= limit && Array.isArray(entry.value) && entry.value.length > 0) {
+      res.set('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
+      res.set('X-Search-Cache', 'HIT-SUPERSET');
+      return res.json(entry.value.slice(0, limit));
+    }
+  }
 
-    // A. Artists Search
-    if (searchType === 'artist') {
-      try {
-        const artistRes = await yt.music.search(query, { type: 'artist' });
-        const artists = (artistRes.artists as any)?.contents || [];
-        for (const item of artists) {
-          const aId = String(item.id || '');
-          if (!aId || seen.has(aId)) continue;
-          seen.add(aId);
+  // 2. Single-flight coalescing so duplicate concurrent searches hit upstream only once
+  let searchPromise = inFlightSearches.get(exactKey);
+  if (!searchPromise) {
+    searchPromise = (async (): Promise<{ results: any[]; hadError: boolean }> => {
+      const results: any[] = [];
+      const seen = new Set<string>();
+      let hadError = false;
 
-          const name = String(item.name || item.title || 'Unknown Artist');
-          const thumbs = item.thumbnails || [];
-          const thumbnailUrl =
-            thumbs[thumbs.length - 1]?.url ||
-            thumbs[0]?.url ||
-            `https://i.ytimg.com/i/${aId}/1.jpg`;
+      const yt = await getInnertube();
 
-          const rawSub = item.subscribers || item.subtitle;
-          let subscribers = 'Verified Artist';
-          if (typeof rawSub === 'string') {
-            subscribers = rawSub;
-          } else if (rawSub && typeof rawSub === 'object') {
-            if (typeof rawSub.text === 'string') {
-              subscribers = rawSub.text;
-            } else if (Array.isArray(rawSub.runs)) {
-              subscribers = rawSub.runs.map((r: any) => r.text || '').join('');
+      // A. Artists Search
+      if (searchType === 'artist') {
+        try {
+          const artistRes = await withTimeout(
+            yt.music.search(query, { type: 'artist' }),
+            6500,
+            'YT artist search'
+          );
+          const artists = (artistRes.artists as any)?.contents || [];
+          for (const item of artists) {
+            const aId = String(item.id || '');
+            if (!aId || seen.has(aId)) continue;
+            seen.add(aId);
+
+            const name = String(item.name || item.title || 'Unknown Artist');
+            const thumbs = item.thumbnails || [];
+            const thumbnailUrl =
+              thumbs[thumbs.length - 1]?.url ||
+              thumbs[0]?.url ||
+              `https://i.ytimg.com/i/${aId}/1.jpg`;
+
+            const rawSub = item.subscribers || item.subtitle;
+            let subscribers = 'Verified Artist';
+            if (typeof rawSub === 'string') {
+              subscribers = rawSub;
+            } else if (rawSub && typeof rawSub === 'object') {
+              if (typeof rawSub.text === 'string') {
+                subscribers = rawSub.text;
+              } else if (Array.isArray(rawSub.runs)) {
+                subscribers = rawSub.runs.map((r: any) => r.text || '').join('');
+              }
             }
+
+            results.push({
+              id: aId,
+              name,
+              thumbnailUrl,
+              subscribers,
+              topSongs: [],
+            });
+
+            if (results.length >= limit) break;
           }
-
-          results.push({
-            id: aId,
-            name,
-            thumbnailUrl,
-            subscribers,
-            topSongs: [],
-          });
-
-          if (results.length >= limit) break;
+        } catch (aErr: any) {
+          hadError = true;
+          console.warn('YouTube Music artist search error:', aErr?.message || aErr);
         }
-      } catch (aErr: any) {
-        console.warn('YouTube Music artist search error:', aErr?.message || aErr);
+        return { results, hadError };
       }
 
-      searchCache.set(cacheKey, { data: results, timestamp: Date.now() });
-      return res.json(results);
-    }
+      // B. Albums Search
+      if (searchType === 'album') {
+        try {
+          const albumRes = await withTimeout(
+            yt.music.search(query, { type: 'album' }),
+            6500,
+            'YT album search'
+          );
+          const albums = (albumRes.albums as any)?.contents || [];
+          for (const item of albums) {
+            const albId = String(item.id || '');
+            if (!albId || seen.has(albId)) continue;
+            seen.add(albId);
 
-    // B. Albums Search
-    if (searchType === 'album') {
-      try {
-        const albumRes = await yt.music.search(query, { type: 'album' });
-        const albums = (albumRes.albums as any)?.contents || [];
-        for (const item of albums) {
-          const albId = String(item.id || '');
-          if (!albId || seen.has(albId)) continue;
-          seen.add(albId);
+            const title = String(item.title || 'Untitled Album');
+            const artist = String(item.author?.name || item.artists?.[0]?.name || 'Unknown Artist');
+            const year = item.year ? String(item.year) : undefined;
+            const thumbs = item.thumbnails || [];
+            const coverUrl =
+              thumbs[thumbs.length - 1]?.url ||
+              thumbs[0]?.url ||
+              'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=500&q=80';
 
-          const title = String(item.title || 'Untitled Album');
-          const artist = String(item.author?.name || item.artists?.[0]?.name || 'Unknown Artist');
-          const year = item.year ? String(item.year) : undefined;
-          const thumbs = item.thumbnails || [];
-          const coverUrl =
-            thumbs[thumbs.length - 1]?.url ||
-            thumbs[0]?.url ||
-            'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=500&q=80';
+            results.push({
+              id: albId,
+              title,
+              artist,
+              year,
+              coverUrl,
+              songs: [],
+            });
 
-          results.push({
-            id: albId,
-            title,
-            artist,
-            year,
-            coverUrl,
-            songs: [],
-          });
-
-          if (results.length >= limit) break;
+            if (results.length >= limit) break;
+          }
+        } catch (albErr: any) {
+          hadError = true;
+          console.warn('YouTube Music album search error:', albErr?.message || albErr);
         }
-      } catch (albErr: any) {
-        console.warn('YouTube Music album search error:', albErr?.message || albErr);
+        return { results, hadError };
       }
 
-      searchCache.set(cacheKey, { data: results, timestamp: Date.now() });
-      return res.json(results);
-    }
-
-    // C. Songs Search
-    // 1. Primary search: YouTube Music dedicated songs catalog
-    try {
-      const songRes = await yt.music.search(query, { type: 'song' });
-      const songs = (songRes.songs as any)?.contents || [];
-      for (const item of songs) {
-        const vidId = String(item.id || '');
-        if (!vidId || seen.has(vidId)) continue;
-        seen.add(vidId);
-
-        const artist = Array.isArray(item.artists)
-          ? item.artists.map((a: any) => a.name).filter(Boolean).join(', ')
-          : (item.artist?.name || 'Unknown Artist');
-        const durationSeconds = item.duration?.seconds || 210;
-        const title = item.title || 'Untitled Song';
-        const thumbnailUrl =
-          item.thumbnails?.[item.thumbnails.length - 1]?.url ||
-          `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg`;
-
-        results.push({
-          id: `yt-${vidId}`,
-          title,
-          artist,
-          album: item.album?.name || undefined,
-          duration: durationSeconds,
-          thumbnailUrl,
-          source: 'youtube',
-          youtubeId: vidId,
-          playCount: 0,
-        });
-
-        if (results.length >= limit) break;
-      }
-    } catch (songErr: any) {
-      console.warn('YouTube Music songs search notice:', songErr?.message || songErr);
-    }
-
-    // 2. Secondary search: YouTube Music official music videos if results < limit
-    if (results.length < limit) {
+      // C. Songs Search
+      // 1. Primary search: YouTube Music dedicated songs catalog (bounded timeout)
       try {
-        const vidRes = await yt.music.search(query, { type: 'video' });
-        const videos = (vidRes.videos as any)?.contents || [];
-        for (const item of videos) {
+        const songRes = await withTimeout(
+          yt.music.search(query, { type: 'song' }),
+          6500,
+          'YT song search'
+        );
+        const songs = (songRes.songs as any)?.contents || [];
+        for (const item of songs) {
           const vidId = String(item.id || '');
           if (!vidId || seen.has(vidId)) continue;
           seen.add(vidId);
 
           const artist = Array.isArray(item.artists)
             ? item.artists.map((a: any) => a.name).filter(Boolean).join(', ')
-            : (item.author?.name || 'Unknown Artist');
+            : (item.artist?.name || 'Unknown Artist');
           const durationSeconds = item.duration?.seconds || 210;
           const title = item.title || 'Untitled Song';
           const thumbnailUrl =
@@ -235,6 +333,7 @@ app.get('/api/search', async (req: Request, res: Response) => {
             id: `yt-${vidId}`,
             title,
             artist,
+            album: item.album?.name || undefined,
             duration: durationSeconds,
             thumbnailUrl,
             source: 'youtube',
@@ -244,149 +343,263 @@ app.get('/api/search', async (req: Request, res: Response) => {
 
           if (results.length >= limit) break;
         }
-      } catch (vidErr: any) {
-        console.warn('YouTube Music videos search notice:', vidErr?.message || vidErr);
+      } catch (songErr: any) {
+        hadError = true;
+        console.warn('YouTube Music songs search notice:', songErr?.message || songErr);
       }
+
+      // 2. Secondary search: only fetch videos when songs returned too few matches
+      // (YT Music typically returns ~20 official songs; calling video on every limit=30 doubled latency)
+      if (results.length < Math.min(limit, 15)) {
+        try {
+          const vidRes = await withTimeout(
+            yt.music.search(query, { type: 'video' }),
+            5000,
+            'YT video search'
+          );
+          const videos = (vidRes.videos as any)?.contents || [];
+          for (const item of videos) {
+            const vidId = String(item.id || '');
+            if (!vidId || seen.has(vidId)) continue;
+            seen.add(vidId);
+
+            const artist = Array.isArray(item.artists)
+              ? item.artists.map((a: any) => a.name).filter(Boolean).join(', ')
+              : (item.author?.name || 'Unknown Artist');
+            const durationSeconds = item.duration?.seconds || 210;
+            const title = item.title || 'Untitled Song';
+            const thumbnailUrl =
+              item.thumbnails?.[item.thumbnails.length - 1]?.url ||
+              `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg`;
+
+            results.push({
+              id: `yt-${vidId}`,
+              title,
+              artist,
+              duration: durationSeconds,
+              thumbnailUrl,
+              source: 'youtube',
+              youtubeId: vidId,
+              playCount: 0,
+            });
+
+            if (results.length >= limit) break;
+          }
+        } catch (vidErr: any) {
+          hadError = true;
+          console.warn('YouTube Music videos search notice:', vidErr?.message || vidErr);
+        }
+      }
+
+      // 3. Fallback: General YouTube search only if YouTube Music returned 0 tracks
+      if (results.length === 0) {
+        try {
+          const searchRes = await withTimeout(yt.search(query), 5000, 'YT general search');
+          const items = (searchRes.videos || []).slice(0, limit);
+          for (const item of items) {
+            const v = item as any;
+            const vidId = String(v.id || '');
+            if (!vidId || seen.has(vidId)) continue;
+            seen.add(vidId);
+
+            results.push({
+              id: `yt-${vidId}`,
+              title: v.title?.text || v.title || 'Untitled Song',
+              artist: v.author?.name || v.author || 'Unknown Artist',
+              duration: v.duration?.seconds || 210,
+              thumbnailUrl:
+                v.thumbnails?.[v.thumbnails.length - 1]?.url ||
+                `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg`,
+              source: 'youtube',
+              youtubeId: vidId,
+              playCount: 0,
+            });
+          }
+          if (results.length > 0) hadError = false;
+        } catch (genErr: any) {
+          hadError = true;
+          console.warn('YouTube general search notice:', genErr?.message || genErr);
+        }
+      }
+
+      return { results, hadError };
+    })().finally(() => {
+      inFlightSearches.delete(exactKey);
+    });
+
+    inFlightSearches.set(exactKey, searchPromise);
+  }
+
+  try {
+    const { results, hadError } = await searchPromise;
+
+    if (results.length > 0) {
+      searchCache.set(exactKey, results, SEARCH_CACHE_TTL, { limit });
+      console.log(`[Search] Query: "${query}" (${searchType}) -> ${results.length} items found`);
+      res.set('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
+      res.set('X-Search-Cache', 'MISS');
+      return res.json(results);
     }
 
-    // 3. Fallback: General YouTube search only if YouTube Music returned 0 tracks
-    if (results.length === 0) {
-      const searchRes = await yt.search(query);
-      const items = (searchRes.videos || []).slice(0, limit);
-      for (const item of items) {
-        const v = item as any;
-        const vidId = String(v.id || '');
-        if (!vidId || seen.has(vidId)) continue;
-        seen.add(vidId);
-
-        results.push({
-          id: `yt-${vidId}`,
-          title: v.title?.text || v.title || 'Untitled Song',
-          artist: v.author?.name || v.author || 'Unknown Artist',
-          duration: v.duration?.seconds || 210,
-          thumbnailUrl:
-            v.thumbnails?.[v.thumbnails.length - 1]?.url ||
-            `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg`,
-          source: 'youtube',
-          youtubeId: vidId,
-          playCount: 0,
-        });
-      }
+    // Upstream returned 0 results: serve stale cache if available (stale-if-error)
+    const stale = searchCache.getStale(exactKey, SEARCH_STALE_FALLBACK_TTL);
+    if (stale && stale.length > 0) {
+      res.set('Cache-Control', 'public, max-age=60');
+      res.set('X-Search-Cache', 'STALE');
+      return res.json(stale);
     }
 
-    console.log(`[Search] Query: "${query}" (${searchType}) -> ${results.length} items found`);
-    searchCache.set(cacheKey, { data: results, timestamp: Date.now() });
-    return res.json(results);
+    // Only cache genuinely empty results briefly; NEVER poison cache with transient upstream errors
+    if (!hadError) {
+      searchCache.set(exactKey, [], SEARCH_EMPTY_TTL, { limit });
+    }
+    return res.json([]);
   } catch (err: any) {
     console.error('Error during /api/search:', err?.message || err);
+    const stale = searchCache.getStale(exactKey, SEARCH_STALE_FALLBACK_TTL);
+    if (stale && stale.length > 0) {
+      res.set('X-Search-Cache', 'STALE-ERR');
+      return res.json(stale);
+    }
     return res.json([]);
   }
 });
 
-// 2b. YouTube Music Album Tracks Endpoint
+// 2b. YouTube Music Album Tracks Endpoint (with bounded cache & single-flight)
 app.get('/api/album', async (req: Request, res: Response) => {
   const id = String(req.query.id || '').trim();
   if (!id) return res.status(400).json({ error: 'Album ID required' });
 
-  try {
-    const yt = await getInnertube();
-    const alb = await yt.music.getAlbum(id);
-    const header = alb.header as any;
-    const title = header?.title?.text || header?.title || 'Album';
-    const artist =
-      header?.strapline_text_one?.text ||
-      header?.author?.name ||
-      header?.artists?.[0]?.name ||
-      'Artist';
-    const coverUrl =
-      header?.thumbnail?.contents?.[0]?.url ||
-      (alb as any).thumbnails?.[0]?.url ||
-      'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=500&q=80';
-    const year = header?.subtitle?.text ? header.subtitle.text.replace(/[^0-9]/g, '') : undefined;
-
-    const songs: any[] = [];
-    for (const item of (alb.contents || [])) {
-      const track = item as any;
-      const vidId = track.id;
-      if (!vidId) continue;
-
-      songs.push({
-        id: `yt-${vidId}`,
-        title: track.title || 'Untitled Track',
-        artist: track.author?.name || track.artists?.[0]?.name || artist,
-        album: title,
-        duration: track.duration?.seconds || 210,
-        thumbnailUrl: coverUrl,
-        source: 'youtube',
-        youtubeId: vidId,
-        playCount: 0,
-      });
-    }
-
-    return res.json({
-      id,
-      title,
-      artist,
-      coverUrl,
-      year,
-      songs,
-    });
-  } catch (err: any) {
-    console.error('Error in /api/album:', err?.message || err);
-    return res.status(500).json({ error: 'Failed to fetch album tracks' });
+  const cached = albumCache.getFresh(id);
+  if (cached) {
+    res.set('Cache-Control', 'public, max-age=1800, stale-while-revalidate=86400');
+    return res.json(cached);
   }
-});
 
-// 2c. YouTube Music Artist Top Songs & Info Endpoint
-app.get('/api/artist', async (req: Request, res: Response) => {
-  const id = String(req.query.id || '').trim();
-  if (!id) return res.status(400).json({ error: 'Artist ID required' });
+  let promise = inFlightAlbums.get(id);
+  if (!promise) {
+    promise = (async () => {
+      const yt = await getInnertube();
+      const alb = await withTimeout(yt.music.getAlbum(id), 8000, 'YT album fetch');
+      const header = alb.header as any;
+      const title = header?.title?.text || header?.title || 'Album';
+      const artist =
+        header?.strapline_text_one?.text ||
+        header?.author?.name ||
+        header?.artists?.[0]?.name ||
+        'Artist';
+      const coverUrl =
+        header?.thumbnail?.contents?.[0]?.url ||
+        (alb as any).thumbnails?.[0]?.url ||
+        'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=500&q=80';
+      const year = header?.subtitle?.text ? header.subtitle.text.replace(/[^0-9]/g, '') : undefined;
 
-  try {
-    const yt = await getInnertube();
-    const art = await yt.music.getArtist(id);
-    const header = art.header as any;
-    const name = header?.title?.text || header?.title || 'Artist';
-    const subscribers = header?.subscribers?.text || header?.subscribers || 'Verified Artist';
-    const bannerUrl = header?.thumbnails?.[header.thumbnails.length - 1]?.url;
-
-    const topSongsSection = art.sections.find(
-      (s: any) =>
-        (s.title?.text || '').toLowerCase().includes('top') ||
-        (s.title?.text || '').toLowerCase().includes('song')
-    );
-
-    const topSongs: any[] = [];
-    if (topSongsSection && topSongsSection.contents) {
-      for (const item of (topSongsSection.contents as any[])) {
-        const vidId = item.id;
+      const songs: any[] = [];
+      for (const item of (alb.contents || [])) {
+        const track = item as any;
+        const vidId = track.id;
         if (!vidId) continue;
 
-        topSongs.push({
+        songs.push({
           id: `yt-${vidId}`,
-          title: item.title || 'Untitled Song',
-          artist: item.artists?.[0]?.name || name,
-          album: item.album?.name || undefined,
-          duration: item.duration?.seconds || 210,
-          thumbnailUrl:
-            item.thumbnails?.[item.thumbnails.length - 1]?.url ||
-            `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg`,
+          title: track.title || 'Untitled Track',
+          artist: track.author?.name || track.artists?.[0]?.name || artist,
+          album: title,
+          duration: track.duration?.seconds || 210,
+          thumbnailUrl: coverUrl,
           source: 'youtube',
           youtubeId: vidId,
           playCount: 0,
         });
       }
-    }
 
-    return res.json({
-      id,
-      name,
-      subscribers,
-      bannerUrl,
-      topSongs,
+      const payload = { id, title, artist, coverUrl, year, songs };
+      if (songs.length > 0) albumCache.set(id, payload);
+      return payload;
+    })().finally(() => {
+      inFlightAlbums.delete(id);
     });
+    inFlightAlbums.set(id, promise);
+  }
+
+  try {
+    const payload = await promise;
+    res.set('Cache-Control', 'public, max-age=1800, stale-while-revalidate=86400');
+    return res.json(payload);
+  } catch (err: any) {
+    console.error('Error in /api/album:', err?.message || err);
+    const stale = albumCache.getStale(id, SEARCH_STALE_FALLBACK_TTL);
+    if (stale) return res.json(stale);
+    return res.status(500).json({ error: 'Failed to fetch album tracks' });
+  }
+});
+
+// 2c. YouTube Music Artist Top Songs & Info Endpoint (with bounded cache & single-flight)
+app.get('/api/artist', async (req: Request, res: Response) => {
+  const id = String(req.query.id || '').trim();
+  if (!id) return res.status(400).json({ error: 'Artist ID required' });
+
+  const cached = artistCache.getFresh(id);
+  if (cached) {
+    res.set('Cache-Control', 'public, max-age=1800, stale-while-revalidate=86400');
+    return res.json(cached);
+  }
+
+  let promise = inFlightArtists.get(id);
+  if (!promise) {
+    promise = (async () => {
+      const yt = await getInnertube();
+      const art = await withTimeout(yt.music.getArtist(id), 8000, 'YT artist fetch');
+      const header = art.header as any;
+      const name = header?.title?.text || header?.title || 'Artist';
+      const subscribers = header?.subscribers?.text || header?.subscribers || 'Verified Artist';
+      const bannerUrl = header?.thumbnails?.[header.thumbnails.length - 1]?.url;
+
+      const topSongsSection = art.sections.find(
+        (s: any) =>
+          (s.title?.text || '').toLowerCase().includes('top') ||
+          (s.title?.text || '').toLowerCase().includes('song')
+      );
+
+      const topSongs: any[] = [];
+      if (topSongsSection && topSongsSection.contents) {
+        for (const item of (topSongsSection.contents as any[])) {
+          const vidId = item.id;
+          if (!vidId) continue;
+
+          topSongs.push({
+            id: `yt-${vidId}`,
+            title: item.title || 'Untitled Song',
+            artist: item.artists?.[0]?.name || name,
+            album: item.album?.name || undefined,
+            duration: item.duration?.seconds || 210,
+            thumbnailUrl:
+              item.thumbnails?.[item.thumbnails.length - 1]?.url ||
+              `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg`,
+            source: 'youtube',
+            youtubeId: vidId,
+            playCount: 0,
+          });
+        }
+      }
+
+      const payload = { id, name, subscribers, bannerUrl, topSongs };
+      if (topSongs.length > 0) artistCache.set(id, payload);
+      return payload;
+    })().finally(() => {
+      inFlightArtists.delete(id);
+    });
+    inFlightArtists.set(id, promise);
+  }
+
+  try {
+    const payload = await promise;
+    res.set('Cache-Control', 'public, max-age=1800, stale-while-revalidate=86400');
+    return res.json(payload);
   } catch (err: any) {
     console.error('Error in /api/artist:', err?.message || err);
+    const stale = artistCache.getStale(id, SEARCH_STALE_FALLBACK_TTL);
+    if (stale) return res.json(stale);
     return res.status(500).json({ error: 'Failed to fetch artist info' });
   }
 });

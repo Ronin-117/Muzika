@@ -1,23 +1,84 @@
 import { Song, Artist, Album } from '../types/music';
+import { searchCacheService, normalizeQuery } from './searchCacheService';
 
-// Cache recent search queries to minimize redundant network requests
-const searchCache = new Map<string, Song[]>();
-const genreCache = new Map<string, Song[]>();
+const REQUEST_TIMEOUT_MS = 10000;
+const revalidatingKeys = new Set<string>();
+const inFlightRequests = new Map<string, Promise<any[]>>();
+
+function createTimedSignal(
+  callerSignal?: AbortSignal,
+  timeoutMs = REQUEST_TIMEOUT_MS
+): { signal: AbortSignal; cleanup: () => void } {
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
+  const onCallerAbort = () => ctrl.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      ctrl.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      window.clearTimeout(timer);
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    },
+  };
+}
 
 export class OnlineMusicService {
   /**
-   * Searches online music catalog for FULL-LENGTH tracks (complete songs from 0:00 to end)
-   * with high-resolution artwork and direct high-fidelity MP3 audio streams.
+   * Synchronously inspect persistent cache + prefix previews so SearchScreen
+   * can render instant results (<1ms) with zero blocking spinner.
    */
-  static async searchOnlineMusic(query: string, limit = 30, signal?: AbortSignal): Promise<Song[]> {
-    const trimmed = query.trim();
-    if (!trimmed) return [];
+  static peekCachedSearch(
+    query: string,
+    songLimit = 30,
+    artistLimit = 10,
+    albumLimit = 10
+  ): {
+    songs: Song[] | null;
+    artists: Artist[] | null;
+    albums: Album[] | null;
+    songsStatus: 'fresh' | 'stale' | 'miss';
+    artistsStatus: 'fresh' | 'stale' | 'miss';
+    albumsStatus: 'fresh' | 'stale' | 'miss';
+    previewSongs: Song[];
+    previewArtists: Artist[];
+    previewAlbums: Album[];
+  } {
+    const songHit = searchCacheService.get<Song>('song', query, songLimit);
+    const artistHit = searchCacheService.get<Artist>('artist', query, artistLimit);
+    const albumHit = searchCacheService.get<Album>('album', query, albumLimit);
 
-    const cacheKey = `${trimmed.toLowerCase()}_${limit}`;
-    if (searchCache.has(cacheKey)) {
-      return searchCache.get(cacheKey)!;
-    }
+    const hasAnyExact = !!(songHit || artistHit || albumHit);
+    const previews = hasAnyExact
+      ? { songs: [], artists: [], albums: [] }
+      : searchCacheService.peekMatchingItems(query, 20, 8, 8);
 
+    return {
+      songs: songHit ? songHit.data : null,
+      artists: artistHit ? artistHit.data : null,
+      albums: albumHit ? albumHit.data : null,
+      songsStatus: songHit ? songHit.status : 'miss',
+      artistsStatus: artistHit ? artistHit.status : 'miss',
+      albumsStatus: albumHit ? albumHit.status : 'miss',
+      previewSongs: previews.songs,
+      previewArtists: previews.artists,
+      previewAlbums: previews.albums,
+    };
+  }
+
+  private static async fetchSongsFromNetwork(
+    trimmed: string,
+    limit: number,
+    callerSignal?: AbortSignal
+  ): Promise<Song[]> {
+    const { signal, cleanup } = createTimedSignal(callerSignal, REQUEST_TIMEOUT_MS);
     try {
       // 1. Query full-stack backend /api/search for genuine full-length YouTube Music tracks
       const backendUrl = `/api/search?q=${encodeURIComponent(trimmed)}&limit=${limit}`;
@@ -29,28 +90,31 @@ export class OnlineMusicService {
             id: item.id || `yt-${item.youtubeId}`,
             title: item.title,
             artist: item.artist,
-            duration: item.duration || 210, // Complete song duration from 0:00 to end
+            album: item.album,
+            duration: item.duration || 210,
             thumbnailUrl: item.thumbnailUrl,
             source: 'youtube' as const,
             youtubeId: item.youtubeId,
             playCount: item.playCount || 0,
           }));
-
-          searchCache.set(cacheKey, songs);
+          searchCacheService.set('song', trimmed, limit, songs);
           return songs;
         }
       }
     } catch (err: any) {
-      if (err?.name === 'AbortError') return [];
-      console.warn('Backend search failed, checking fallbacks:', err);
+      if (callerSignal?.aborted) return [];
+      console.warn('Backend search failed, checking fallbacks:', err?.message || err);
+    } finally {
+      cleanup();
     }
 
-    if (signal?.aborted) return [];
+    if (callerSignal?.aborted) return [];
 
-    // 2. Fallback to iTunes search if backend returned no results
+    // 2. Fallback to iTunes search if backend returned no results or timed out
+    const { signal: itunesSignal, cleanup: cleanupItunes } = createTimedSignal(callerSignal, 7000);
     try {
       const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(trimmed)}&entity=song&limit=${limit}`;
-      const res = await fetch(itunesUrl, { signal });
+      const res = await fetch(itunesUrl, { signal: itunesSignal });
       if (!res.ok) return [];
 
       const data = await res.json();
@@ -84,53 +148,101 @@ export class OnlineMusicService {
           };
         });
 
-      searchCache.set(cacheKey, songs);
+      if (songs.length > 0) {
+        searchCacheService.set('song', trimmed, limit, songs);
+      }
       return songs;
     } catch {
       return [];
+    } finally {
+      cleanupItunes();
     }
   }
 
   /**
-   * Fetches top full-length tracks for a specific genre or mood
+   * Searches online music catalog for FULL-LENGTH tracks with persistent LRU/SWR caching.
+   */
+  static async searchOnlineMusic(
+    query: string,
+    limit = 30,
+    signal?: AbortSignal,
+    forceRefresh = false
+  ): Promise<Song[]> {
+    const trimmed = query.trim();
+    const norm = normalizeQuery(trimmed);
+    if (!norm) return [];
+
+    if (!forceRefresh) {
+      const hit = searchCacheService.get<Song>('song', trimmed, limit);
+      if (hit) {
+        if (hit.status === 'stale' && (typeof navigator === 'undefined' || navigator.onLine)) {
+          const revalKey = `song_${norm}_${limit}`;
+          if (!revalidatingKeys.has(revalKey)) {
+            revalidatingKeys.add(revalKey);
+            this.fetchSongsFromNetwork(trimmed, limit)
+              .catch(() => {})
+              .finally(() => revalidatingKeys.delete(revalKey));
+          }
+        }
+        return hit.data;
+      }
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return searchCacheService.get<Song>('song', trimmed, limit, true)?.data || [];
+    }
+
+    const reqKey = `song_${norm}_${limit}`;
+    if (!signal && inFlightRequests.has(reqKey)) {
+      return inFlightRequests.get(reqKey)! as Promise<Song[]>;
+    }
+
+    const promise = this.fetchSongsFromNetwork(trimmed, limit, signal).then((songs) => {
+      if (songs.length > 0) return songs;
+      // Offline/error safety net: keep expired cached data rather than showing blank results
+      return searchCacheService.get<Song>('song', trimmed, limit, true)?.data || [];
+    });
+
+    if (!signal) {
+      inFlightRequests.set(reqKey, promise);
+      promise.finally(() => inFlightRequests.delete(reqKey));
+    }
+
+    return promise;
+  }
+
+  /**
+   * Fetches top full-length tracks for a specific genre or mood (backed by persistent SWR cache)
    */
   static async fetchTracksByGenre(genre: string, limit = 25): Promise<Song[]> {
-    const key = `${genre.toLowerCase()}_${limit}`;
-    if (genreCache.has(key)) {
-      return genreCache.get(key)!;
-    }
-
-    try {
-      // Query backend for curated full-length genre tracks
-      const songs = await this.searchOnlineMusic(`${genre} Hits`, limit);
-      if (songs.length > 0) {
-        genreCache.set(key, songs);
-        return songs;
-      }
-    } catch {
-      // ignore
-    }
-
+    const songs = await this.searchOnlineMusic(`${genre} Hits`, limit);
+    if (songs.length > 0) return songs;
     return this.searchOnlineMusic(genre, limit);
   }
 
-  /**
-   * Searches for verified artists online via YouTube Music
-   */
-  static async searchOnlineArtists(query: string, limit = 12, signal?: AbortSignal): Promise<Artist[]> {
-    const trimmed = query.trim();
-    if (!trimmed) return [];
-
+  private static async fetchArtistsFromNetwork(
+    trimmed: string,
+    limit: number,
+    callerSignal?: AbortSignal
+  ): Promise<Artist[]> {
+    const { signal, cleanup } = createTimedSignal(callerSignal, REQUEST_TIMEOUT_MS);
     try {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}&type=artist&limit=${limit}`, { signal });
+      const res = await fetch(
+        `/api/search?q=${encodeURIComponent(trimmed)}&type=artist&limit=${limit}`,
+        { signal }
+      );
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data) && data.length > 0) {
-          return data.map((item: any) => {
+          const artists: Artist[] = data.map((item: any) => {
             const rawSub = item.subscribers;
-            const subscribers = typeof rawSub === 'string'
-              ? rawSub
-              : (rawSub?.text || (Array.isArray(rawSub?.runs) ? rawSub.runs.map((r: any) => r.text || '').join('') : 'Verified Artist'));
+            const subscribers =
+              typeof rawSub === 'string'
+                ? rawSub
+                : rawSub?.text ||
+                  (Array.isArray(rawSub?.runs)
+                    ? rawSub.runs.map((r: any) => r.text || '').join('')
+                    : 'Verified Artist');
 
             return {
               id: String(item.id || ''),
@@ -142,30 +254,86 @@ export class OnlineMusicService {
               topSongs: item.topSongs || [],
             };
           });
+          searchCacheService.set('artist', trimmed, limit, artists);
+          return artists;
         }
       }
     } catch (err: any) {
-      if (err?.name !== 'AbortError') {
-        console.warn('Online artist search error:', err);
+      if (!callerSignal?.aborted) {
+        console.warn('Online artist search error:', err?.message || err);
       }
+    } finally {
+      cleanup();
     }
-
     return [];
   }
 
   /**
-   * Searches for official albums online via YouTube Music
+   * Searches for verified artists online via YouTube Music with persistent LRU/SWR caching
    */
-  static async searchOnlineAlbums(query: string, limit = 12, signal?: AbortSignal): Promise<Album[]> {
+  static async searchOnlineArtists(
+    query: string,
+    limit = 12,
+    signal?: AbortSignal,
+    forceRefresh = false
+  ): Promise<Artist[]> {
     const trimmed = query.trim();
-    if (!trimmed) return [];
+    const norm = normalizeQuery(trimmed);
+    if (!norm) return [];
 
+    if (!forceRefresh) {
+      const hit = searchCacheService.get<Artist>('artist', trimmed, limit);
+      if (hit) {
+        if (hit.status === 'stale' && (typeof navigator === 'undefined' || navigator.onLine)) {
+          const revalKey = `artist_${norm}_${limit}`;
+          if (!revalidatingKeys.has(revalKey)) {
+            revalidatingKeys.add(revalKey);
+            this.fetchArtistsFromNetwork(trimmed, limit)
+              .catch(() => {})
+              .finally(() => revalidatingKeys.delete(revalKey));
+          }
+        }
+        return hit.data;
+      }
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return searchCacheService.get<Artist>('artist', trimmed, limit, true)?.data || [];
+    }
+
+    const reqKey = `artist_${norm}_${limit}`;
+    if (!signal && inFlightRequests.has(reqKey)) {
+      return inFlightRequests.get(reqKey)! as Promise<Artist[]>;
+    }
+
+    const promise = this.fetchArtistsFromNetwork(trimmed, limit, signal).then((artists) => {
+      if (artists.length > 0) return artists;
+      return searchCacheService.get<Artist>('artist', trimmed, limit, true)?.data || [];
+    });
+
+    if (!signal) {
+      inFlightRequests.set(reqKey, promise);
+      promise.finally(() => inFlightRequests.delete(reqKey));
+    }
+
+    return promise;
+  }
+
+  private static async fetchAlbumsFromNetwork(
+    trimmed: string,
+    limit: number,
+    callerSignal?: AbortSignal
+  ): Promise<Album[]> {
+    const { signal, cleanup } = createTimedSignal(callerSignal, REQUEST_TIMEOUT_MS);
     try {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}&type=album&limit=${limit}`, { signal });
+      const res = await fetch(
+        `/api/search?q=${encodeURIComponent(trimmed)}&type=album&limit=${limit}`,
+        { signal }
+      );
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data) && data.length > 0) {
-          return data.map((item: any) => ({
+          const albums: Album[] = data.map((item: any) => ({
             id: item.id,
             title: item.title,
             artist: item.artist,
@@ -173,15 +341,69 @@ export class OnlineMusicService {
             coverUrl: item.coverUrl,
             songs: item.songs || [],
           }));
+          searchCacheService.set('album', trimmed, limit, albums);
+          return albums;
         }
       }
     } catch (err: any) {
-      if (err?.name !== 'AbortError') {
-        console.warn('Online album search error:', err);
+      if (!callerSignal?.aborted) {
+        console.warn('Online album search error:', err?.message || err);
+      }
+    } finally {
+      cleanup();
+    }
+    return [];
+  }
+
+  /**
+   * Searches for official albums online via YouTube Music with persistent LRU/SWR caching
+   */
+  static async searchOnlineAlbums(
+    query: string,
+    limit = 12,
+    signal?: AbortSignal,
+    forceRefresh = false
+  ): Promise<Album[]> {
+    const trimmed = query.trim();
+    const norm = normalizeQuery(trimmed);
+    if (!norm) return [];
+
+    if (!forceRefresh) {
+      const hit = searchCacheService.get<Album>('album', trimmed, limit);
+      if (hit) {
+        if (hit.status === 'stale' && (typeof navigator === 'undefined' || navigator.onLine)) {
+          const revalKey = `album_${norm}_${limit}`;
+          if (!revalidatingKeys.has(revalKey)) {
+            revalidatingKeys.add(revalKey);
+            this.fetchAlbumsFromNetwork(trimmed, limit)
+              .catch(() => {})
+              .finally(() => revalidatingKeys.delete(revalKey));
+          }
+        }
+        return hit.data;
       }
     }
 
-    return [];
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return searchCacheService.get<Album>('album', trimmed, limit, true)?.data || [];
+    }
+
+    const reqKey = `album_${norm}_${limit}`;
+    if (!signal && inFlightRequests.has(reqKey)) {
+      return inFlightRequests.get(reqKey)! as Promise<Album[]>;
+    }
+
+    const promise = this.fetchAlbumsFromNetwork(trimmed, limit, signal).then((albums) => {
+      if (albums.length > 0) return albums;
+      return searchCacheService.get<Album>('album', trimmed, limit, true)?.data || [];
+    });
+
+    if (!signal) {
+      inFlightRequests.set(reqKey, promise);
+      promise.finally(() => inFlightRequests.delete(reqKey));
+    }
+
+    return promise;
   }
 
   /**

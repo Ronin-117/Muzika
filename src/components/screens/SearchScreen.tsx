@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { Song, Artist, Album } from '../../types/music';
 import { OnlineMusicService } from '../../services/onlineMusicService';
+import { searchCacheService } from '../../services/searchCacheService';
 import { SwipeableSongRow } from '../common/SwipeableSongRow';
 import { PlayingBars, isSameSong } from '../common/PlayingBars';
 
@@ -77,16 +78,23 @@ export const SearchScreen: React.FC = () => {
   const [visibleSongsLimit, setVisibleSongsLimit] = useState(INITIAL_VISIBLE_SONGS);
   const [visibleAlbumsLimit, setVisibleAlbumsLimit] = useState(INITIAL_VISIBLE_ALBUMS);
 
-  const [searchHistory, setSearchHistory] = useState<string[]>([
-    'The Weeknd',
-    'Coldplay',
-    'Taylor Swift',
-    'Billie Eilish',
-    'Lofi Chill Beats',
-  ]);
+  const [searchHistory, setSearchHistory] = useState<string[]>(() =>
+    searchCacheService.getSearchHistory()
+  );
 
   const searchDebounceRef = useRef<number | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
+  const immediateNextSearchRef = useRef<boolean>(false);
+
+  const pushSearchHistory = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean) return;
+    setSearchHistory((prev) => {
+      const next = [clean, ...prev.filter((item) => item.toLowerCase() !== clean.toLowerCase())].slice(0, 10);
+      searchCacheService.saveSearchHistory(next);
+      return next;
+    });
+  };
 
   // Reset pagination caps cleanly whenever query changes
   useEffect(() => {
@@ -94,7 +102,8 @@ export const SearchScreen: React.FC = () => {
     setVisibleAlbumsLimit(INITIAL_VISIBLE_ALBUMS);
   }, [deferredQuery]);
 
-  // Perform live online music search as user types with AbortController & zero input blocking
+  // Perform live online music search with instant persistent cache, prefix previews,
+  // filter-aware fetching, and smart debounce/abort handling
   useEffect(() => {
     const trimmed = query.trim();
 
@@ -108,6 +117,7 @@ export const SearchScreen: React.FC = () => {
     }
 
     if (trimmed.length < 2) {
+      immediateNextSearchRef.current = false;
       if (!trimmed) {
         setOnlineResults([]);
         setOnlineArtists([]);
@@ -117,20 +127,76 @@ export const SearchScreen: React.FC = () => {
       return;
     }
 
+    // 1. Synchronous instant cache check (<1ms)
+    const peek = OnlineMusicService.peekCachedSearch(trimmed, 30, 10, 10);
+    const needSongs = filterType === 'all' || filterType === 'songs';
+    const needArtists = filterType === 'all' || filterType === 'artists';
+    const needAlbums = filterType === 'all' || filterType === 'albums';
+
+    if (peek.songs) {
+      setOnlineResults(peek.songs);
+    } else if (needSongs) {
+      setOnlineResults(peek.previewSongs);
+    }
+
+    if (peek.artists) {
+      setOnlineArtists(peek.artists);
+    } else if (needArtists) {
+      setOnlineArtists(peek.previewArtists);
+    }
+
+    if (peek.albums) {
+      setOnlineAlbums(peek.albums);
+    } else if (needAlbums) {
+      setOnlineAlbums(peek.previewAlbums);
+    }
+
+    // Determine if we actually need to call the backend right now
+    const fetchSongs = needSongs && peek.songsStatus === 'miss';
+    const fetchArtists = needArtists && peek.artistsStatus === 'miss';
+    const fetchAlbums = needAlbums && peek.albumsStatus === 'miss';
+
+    // Fresh/stale cache hit covers everything needed — no blocking spinner!
+    if (!fetchSongs && !fetchArtists && !fetchAlbums) {
+      immediateNextSearchRef.current = false;
+      setIsSearchingOnline(false);
+      // Silently trigger SWR background refresh for any stale hit
+      if (needSongs && peek.songsStatus === 'stale') {
+        OnlineMusicService.searchOnlineMusic(trimmed, 30).catch(() => {});
+      }
+      if (needArtists && peek.artistsStatus === 'stale') {
+        OnlineMusicService.searchOnlineArtists(trimmed, 10).catch(() => {});
+      }
+      if (needAlbums && peek.albumsStatus === 'stale') {
+        OnlineMusicService.searchOnlineAlbums(trimmed, 10).catch(() => {});
+      }
+      return;
+    }
+
+    const runImmediate = immediateNextSearchRef.current;
+    immediateNextSearchRef.current = false;
     setIsSearchingOnline(true);
+
+    const delayMs = runImmediate ? 0 : 380;
     searchDebounceRef.current = window.setTimeout(async () => {
       const controller = new AbortController();
       searchAbortRef.current = controller;
       try {
         const [songs, artists, albums] = await Promise.all([
-          OnlineMusicService.searchOnlineMusic(trimmed, 30, controller.signal),
-          OnlineMusicService.searchOnlineArtists(trimmed, 10, controller.signal),
-          OnlineMusicService.searchOnlineAlbums(trimmed, 10, controller.signal),
+          fetchSongs
+            ? OnlineMusicService.searchOnlineMusic(trimmed, 30, controller.signal)
+            : Promise.resolve(peek.songs),
+          fetchArtists
+            ? OnlineMusicService.searchOnlineArtists(trimmed, 10, controller.signal)
+            : Promise.resolve(peek.artists),
+          fetchAlbums
+            ? OnlineMusicService.searchOnlineAlbums(trimmed, 10, controller.signal)
+            : Promise.resolve(peek.albums),
         ]);
         if (controller.signal.aborted) return;
-        setOnlineResults(songs);
-        setOnlineArtists(artists);
-        setOnlineAlbums(albums);
+        if (fetchSongs && songs) setOnlineResults(songs);
+        if (fetchArtists && artists) setOnlineArtists(artists);
+        if (fetchAlbums && albums) setOnlineAlbums(albums);
       } catch (err: any) {
         if (err?.name !== 'AbortError') {
           console.warn('Online search error:', err);
@@ -140,28 +206,49 @@ export const SearchScreen: React.FC = () => {
           setIsSearchingOnline(false);
         }
       }
-    }, 260);
+    }, delayMs);
 
     return () => {
       if (searchDebounceRef.current) window.clearTimeout(searchDebounceRef.current);
       if (searchAbortRef.current) searchAbortRef.current.abort();
     };
-  }, [query]);
+  }, [query, filterType]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!query.trim()) return;
-    if (!searchHistory.includes(query.trim())) {
-      setSearchHistory([query.trim(), ...searchHistory.slice(0, 7)]);
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    pushSearchHistory(trimmed);
+    // Bypass debounce if user explicitly presses Enter
+    if (searchDebounceRef.current) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
     }
+    const controller = new AbortController();
+    if (searchAbortRef.current) searchAbortRef.current.abort();
+    searchAbortRef.current = controller;
+    setIsSearchingOnline(true);
+    Promise.all([
+      OnlineMusicService.searchOnlineMusic(trimmed, 30, controller.signal),
+      OnlineMusicService.searchOnlineArtists(trimmed, 10, controller.signal),
+      OnlineMusicService.searchOnlineAlbums(trimmed, 10, controller.signal),
+    ])
+      .then(([songs, artists, albums]) => {
+        if (controller.signal.aborted) return;
+        setOnlineResults(songs);
+        setOnlineArtists(artists);
+        setOnlineAlbums(albums);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setIsSearchingOnline(false);
+      });
   };
 
   const handleSelectSuggestion = (text: string) => {
     hapticFeedback();
+    immediateNextSearchRef.current = true;
     setQuery(text);
-    if (!searchHistory.includes(text)) {
-      setSearchHistory([text, ...searchHistory.slice(0, 7)]);
-    }
+    pushSearchHistory(text);
   };
 
   // Helper to extract YouTube video ID from links or raw ID (RiPlay Go To Link)
@@ -466,7 +553,10 @@ export const SearchScreen: React.FC = () => {
               <History className="w-3.5 h-3.5" /> Recent Searches
             </span>
             <button
-              onClick={() => setSearchHistory([])}
+              onClick={() => {
+                setSearchHistory([]);
+                searchCacheService.saveSearchHistory([]);
+              }}
               className="text-xs opacity-40 hover:opacity-100"
             >
               Clear
