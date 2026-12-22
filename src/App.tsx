@@ -96,7 +96,9 @@ function MuzikaApp() {
       <MiniPlayer />
 
       {/* Full Player Modal */}
-      <FullScreenPlayer />
+      <ErrorBoundary>
+        <FullScreenPlayer />
+      </ErrorBoundary>
 
       {/* Audio & Tool Sheets */}
       <EqualizerSheet />

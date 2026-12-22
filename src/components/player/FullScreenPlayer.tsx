@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useMusic, usePlaybackTime } from '../../context/MusicContext';
 import {
   ChevronDown,
@@ -35,11 +35,14 @@ import { QueueView } from './QueueView';
 import { VisualizerCanvas } from './VisualizerCanvas';
 import {
   VisualizerMode,
+  clearVisualizerBooting,
   getNextVisualizerMode,
   getVisualizerOption,
   loadVisualizerMode,
+  markVisualizerBooting,
   saveVisualizerMode,
 } from './visualizers';
+import { VisualizerErrorBoundary } from './visualizers/visualizerUtils';
 
 export const FullScreenPlayer: React.FC = () => {
   const {
@@ -79,6 +82,32 @@ export const FullScreenPlayer: React.FC = () => {
     loadVisualizerMode()
   );
 
+  const handleVisualizerHealthy = useCallback(() => {
+    clearVisualizerBooting();
+  }, []);
+
+  const handleVisualizerCrash = useCallback(() => {
+    clearVisualizerBooting();
+    setVisualizerMode('vinyl');
+    saveVisualizerMode('vinyl');
+  }, []);
+
+  useEffect(() => {
+    if (!isPlayerOpen || activeTab !== 'cover' || visualizerMode === 'vinyl') {
+      clearVisualizerBooting();
+      return;
+    }
+    markVisualizerBooting(visualizerMode);
+    const onUnload = () => clearVisualizerBooting();
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+      clearVisualizerBooting();
+    };
+  }, [isPlayerOpen, activeTab, visualizerMode]);
+
   if (!isPlayerOpen || !currentSong) return null;
 
   const activeVisualizer = getVisualizerOption(visualizerMode);
@@ -88,6 +117,7 @@ export const FullScreenPlayer: React.FC = () => {
   const cycleVisualizer = () => {
     hapticFeedback();
     const next = getNextVisualizerMode(visualizerMode);
+    markVisualizerBooting(next);
     setVisualizerMode(next);
     saveVisualizerMode(next);
   };
@@ -116,7 +146,7 @@ export const FullScreenPlayer: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col justify-between overflow-hidden animate-in slide-in-from-bottom duration-300 backdrop-blur-2xl"
+      className="fixed inset-0 z-50 flex flex-col justify-between overflow-hidden animate-in slide-in-from-bottom duration-300"
       style={{ backgroundColor: themeColors.background0, color: themeColors.text }}
     >
       {/* Background ambient glow matching cover art */}
@@ -210,14 +240,21 @@ export const FullScreenPlayer: React.FC = () => {
               </>
             ) : (
               <div className="w-full flex-1 min-h-[220px] max-h-[380px] flex items-center justify-center">
-                <ActiveVisualizerComponent
-                  isPlaying={isPlaying}
-                  accentHex={themeColors.accent}
-                  backgroundHex={themeColors.background0}
-                  coverUrl={coverUrl}
-                  title={currentSong.title}
-                  artist={currentSong.artist}
-                />
+                <VisualizerErrorBoundary
+                  key={visualizerMode}
+                  onError={handleVisualizerCrash}
+                >
+                  <ActiveVisualizerComponent
+                    isPlaying={isPlaying}
+                    accentHex={themeColors.accent}
+                    backgroundHex={themeColors.background0}
+                    coverUrl={coverUrl}
+                    title={currentSong.title}
+                    artist={currentSong.artist}
+                    onHealthy={handleVisualizerHealthy}
+                    onError={handleVisualizerCrash}
+                  />
+                </VisualizerErrorBoundary>
               </div>
             )}
 

@@ -218,28 +218,32 @@ class WebAudioEqualizerEngine {
       this.audioCtx &&
       this.audioCtx.state === 'running'
     ) {
-      this.analyser.getByteFrequencyData(this.freqData);
-      const data = this.freqData;
+      try {
+        this.analyser.getByteFrequencyData(this.freqData);
+        const data = this.freqData;
 
-      let bassSum = 0;
-      for (let i = 0; i < 6; i++) bassSum += data[i];
-      const bass = bassSum / (6 * 255);
+        let bassSum = 0;
+        for (let i = 0; i < 6; i++) bassSum += data[i];
+        const bass = bassSum / (6 * 255);
 
-      let midSum = 0;
-      for (let i = 6; i < 30; i++) midSum += data[i];
-      const mid = midSum / (24 * 255);
+        let midSum = 0;
+        for (let i = 6; i < 30; i++) midSum += data[i];
+        const mid = midSum / (24 * 255);
 
-      let highSum = 0;
-      for (let i = 30; i < 80; i++) highSum += data[i];
-      const high = highSum / (50 * 255);
+        let highSum = 0;
+        for (let i = 30; i < 80; i++) highSum += data[i];
+        const high = highSum / (50 * 255);
 
-      if (bass + mid + high > 0.015) {
-        return {
-          bass: Math.min(1, bass * 1.15),
-          mid: Math.min(1, mid * 1.25),
-          high: Math.min(1, high * 1.45),
-          isLive: true,
-        };
+        if (bass + mid + high > 0.015) {
+          return {
+            bass: Math.min(1, bass * 1.15),
+            mid: Math.min(1, mid * 1.25),
+            high: Math.min(1, high * 1.45),
+            isLive: true,
+          };
+        }
+      } catch {
+        // Fall through to organic rhythmic envelope
       }
     }
 

@@ -42,10 +42,48 @@ export const VISUALIZER_OPTIONS: VisualizerOption[] = [
   },
 ];
 
-const STORAGE_KEY = 'muzika_player_visualizer_v1';
+// Bumped to v2 so any device stuck on the pre-fix v1 visualizer resets cleanly to Vinyl Disc.
+const LEGACY_STORAGE_KEY = 'muzika_player_visualizer_v1';
+const STORAGE_KEY = 'muzika_player_visualizer_v2';
+const BOOT_GUARD_KEY = 'muzika_player_visualizer_guard_v1';
+
+export function markVisualizerBooting(mode: VisualizerMode): void {
+  try {
+    if (mode === 'vinyl') {
+      localStorage.removeItem(BOOT_GUARD_KEY);
+    } else {
+      localStorage.setItem(BOOT_GUARD_KEY, mode);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearVisualizerBooting(): void {
+  try {
+    localStorage.removeItem(BOOT_GUARD_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function loadVisualizerMode(): VisualizerMode {
   try {
+    // One-time cleanup of the old key that could trap users on a blank screen
+    if (localStorage.getItem(LEGACY_STORAGE_KEY)) {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+      localStorage.removeItem(BOOT_GUARD_KEY);
+      return 'vinyl';
+    }
+
+    // If a previous non-vinyl session crashed before drawing healthy frames, reset safely
+    const crashedMode = localStorage.getItem(BOOT_GUARD_KEY);
+    if (crashedMode) {
+      localStorage.removeItem(BOOT_GUARD_KEY);
+      localStorage.setItem(STORAGE_KEY, 'vinyl');
+      return 'vinyl';
+    }
+
     const saved = localStorage.getItem(STORAGE_KEY) as VisualizerMode | null;
     if (saved && VISUALIZER_OPTIONS.some((o) => o.id === saved)) {
       return saved;
@@ -59,6 +97,9 @@ export function loadVisualizerMode(): VisualizerMode {
 export function saveVisualizerMode(mode: VisualizerMode): void {
   try {
     localStorage.setItem(STORAGE_KEY, mode);
+    if (mode === 'vinyl') {
+      localStorage.removeItem(BOOT_GUARD_KEY);
+    }
   } catch {
     // Ignore storage errors
   }
